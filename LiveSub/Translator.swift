@@ -150,14 +150,24 @@ final class Translator: ObservableObject {
         self.geminiEnabled = geminiEnabled
         self.geminiModel = GeminiTranslator.sanitizedModel(geminiModel)
         self.geminiSessionDisabled = false
-        self.cachedAPIKey = geminiEnabled ? KeychainStore.load() : nil
 
         if let until = quotaCooldownUntil, Date() >= until {
             quotaCooldownUntil = nil
         }
 
-        if geminiEnabled, cachedAPIKey == nil {
-            statusMessage = "Gemini 已開啟但尚未儲存 key，目前用裝置端翻譯"
+        if geminiEnabled {
+            switch KeychainStore.loadResult() {
+            case .success(let key):
+                self.cachedAPIKey = key
+                if key == nil {
+                    statusMessage = "Gemini 已開啟但尚未儲存 key，目前用裝置端翻譯"
+                }
+            case .failure(let error):
+                self.cachedAPIKey = nil
+                statusMessage = "\(error.localizedDescription)，目前改用裝置端翻譯"
+            }
+        } else {
+            self.cachedAPIKey = nil
         }
     }
 
@@ -206,6 +216,7 @@ final class Translator: ObservableObject {
         inFlightGeminiBatch.removeAll()
         inFlightGeminiTask?.cancel()
         inFlightGeminiTask = nil
+        cachedAPIKey = nil
 
         var remaining = interruptedGemini + pendingGemini
         pendingGemini.removeAll()

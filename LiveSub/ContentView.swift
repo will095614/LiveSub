@@ -283,14 +283,21 @@ private struct CurrentSubtitleSection: View {
 }
 
 struct ContentView: View {
+    private enum Field: Hashable {
+        case apiKey
+        case geminiModel
+    }
+
     @StateObject private var session = SessionController()
     @State private var source: SourceLanguage = ContentView.sources[0]
     @State private var targetID = "zh-Hant"
     @State private var translationConfig: TranslationSession.Configuration?
     @AppStorage("geminiEnabled") private var geminiEnabled = false
     @AppStorage("geminiModel") private var geminiModel = GeminiTranslator.defaultModel
+    @FocusState private var focusedField: Field?
     @State private var apiKeyText = ""
     @State private var keySaved = false
+    @State private var keyJustSaved = false
     @State private var keySaveError = ""
 
     static let sources: [SourceLanguage] = [
@@ -329,39 +336,32 @@ struct ContentView: View {
                         SecureField("Gemini API key", text: $apiKeyText)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .focused($focusedField, equals: .apiKey)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                if !apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    saveAPIKey()
+                                }
+                            }
                         TextField("模型", text: $geminiModel)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        HStack {
-                            Button("儲存 key") {
-                                let trimmed = apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if trimmed.isEmpty {
-                                    KeychainStore.delete()
-                                    keySaved = false
-                                    keySaveError = ""
-                                } else if KeychainStore.save(trimmed) {
-                                    keySaved = true
-                                    keySaveError = ""
-                                } else {
-                                    keySaved = false
-                                    keySaveError = "Keychain 儲存失敗，請重試。"
-                                }
-                            }
-                            Spacer()
-                            Button("清除 key", role: .destructive) {
-                                KeychainStore.delete()
-                                apiKeyText = ""
-                                keySaved = false
-                                keySaveError = ""
-                            }
+                            .focused($focusedField, equals: .geminiModel)
+                        // 兩個按鈕各自獨立成 Form 列，避免同一 HStack 列在 SwiftUI Form 中點擊時同時觸發儲存與清除。
+                        Button("儲存 key") {
+                            saveAPIKey()
+                        }
+                        Button("清除 key", role: .destructive) {
+                            clearAPIKey()
                         }
                         if !keySaveError.isEmpty {
                             Text(keySaveError)
                                 .font(.footnote)
                                 .foregroundStyle(.red)
                         }
-                        Text(keySaved ? "key 已存在手機 Keychain（不會進程式碼）。" : "尚未儲存 key；沒 key 時自動用裝置端翻譯。")
+                        Text(keyStatusText)
                             .font(.footnote)
+                            .foregroundStyle(keySaved ? Color.green : Color.secondary)
                         Text("免費額度約每天 500 次請求（以 Google project 計，實際以 AI Studio 顯示為準）。App 滿 4 句或約 8 秒打包送一次，約可看 80 分鐘以上直播；額度用完自動退回裝置端翻譯，不中斷字幕。免費層送出的文字 Google 可能用來改善產品。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -423,10 +423,21 @@ struct ContentView: View {
             }
             .navigationTitle("LiveSub 即時字幕")
             .onAppear {
-                apiKeyText = KeychainStore.load() ?? ""
-                keySaved = !apiKeyText.isEmpty
+                loadSavedAPIKey()
                 if translationConfig == nil {
                     updateTranslationConfig()
+                }
+            }
+            .onChange(of: apiKeyText) { oldValue, newValue in
+                if oldValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    != newValue.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    keyJustSaved = false
+                    keySaveError = ""
+                }
+            }
+            .onChange(of: geminiEnabled) { _, enabled in
+                if enabled && apiKeyText.isEmpty {
+                    loadSavedAPIKey()
                 }
             }
             .onChange(of: source) { _, _ in
@@ -438,6 +449,82 @@ struct ContentView: View {
             .translationTask(translationConfig) { translationSession in
                 await session.translator.runAppleTranslationLoop(using: translationSession)
             }
+        }
+    }
+
+    private var keyStatusText: String {
+        if keyJustSaved && keySaved {
+            return "已儲存！key 已存在手機 Keychain（不會進程式碼）。"
+        }
+        return keySaved
+            ? "key 已存在手機 Keychain（不會進程式碼）。"
+            : "尚未儲存 key；沒 key 時自動用裝置端翻譯。"
+    }
+
+    private func loadSavedAPIKey() {
+        switch KeychainStore.loadResult() {
+        case .success(let savedKey):
+            if let savedKey {
+                apiKeyText = savedKey
+                keySaved = true
+            } else {
+                keySaved = false
+            }
+            keyJustSaved = false
+            keySaveError = ""
+        case .failure(let error):
+            keySaved = false
+            keyJustSaved = false
+            keySaveError = error.localizedDescription
+        }
+    }
+
+    private func saveAPIKey() {
+        let trimmed = apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            keyJustSaved = false
+            keySaveError = "請先輸入或貼上 Gemini API key（若要刪除已儲存的 key，請點「清除 key」）。"
+            refreshStoredKeyFlag()
+            return
+        }
+
+        switch KeychainStore.save(trimmed) {
+        case .success:
+            if apiKeyText != trimmed {
+                apiKeyText = trimmed
+            }
+            keySaved = true
+            keyJustSaved = true
+            keySaveError = ""
+            focusedField = nil
+        case .failure(let error):
+            // 寫入失敗時保留輸入欄內容，讓使用者看得到錯誤碼也不必重新貼上。
+            keyJustSaved = false
+            keySaveError = error.localizedDescription
+            refreshStoredKeyFlag()
+        }
+    }
+
+    private func clearAPIKey() {
+        switch KeychainStore.delete() {
+        case .success:
+            apiKeyText = ""
+            keySaved = false
+            keyJustSaved = false
+            keySaveError = ""
+            focusedField = nil
+        case .failure(let error):
+            keyJustSaved = false
+            keySaveError = error.localizedDescription
+            refreshStoredKeyFlag()
+        }
+    }
+
+    private func refreshStoredKeyFlag() {
+        if case .success(let existing) = KeychainStore.loadResult() {
+            keySaved = (existing != nil)
+        } else {
+            keySaved = false
         }
     }
 

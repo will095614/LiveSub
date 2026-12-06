@@ -1,50 +1,121 @@
 import Foundation
 import Security
 
+enum KeychainError: LocalizedError, Equatable, Sendable {
+    case emptyValue
+    case invalidData
+    case verificationFailed
+    case osStatus(operation: String, status: OSStatus)
+
+    var status: OSStatus? {
+        if case .osStatus(_, let status) = self {
+            return status
+        }
+        return nil
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyValue:
+            return "API key 不可為空。"
+        case .invalidData:
+            return "Keychain 讀取到的資料格式無效。"
+        case .verificationFailed:
+            return "Keychain 寫入後驗證失敗，未能讀回相符的 key。"
+        case .osStatus(let operation, let status):
+            let detail = SecCopyErrorMessageString(status, nil).map { $0 as String } ?? "未知錯誤"
+            return "Keychain \(operation)失敗（OSStatus \(status)：\(detail)）"
+        }
+    }
+}
+
 /// Gemini API 金鑰存 Keychain，不寫進程式碼、不進 repo。
 enum KeychainStore {
     private static let service = "com.will095614.LiveSub"
     private static let account = "gemini-api-key"
 
-    @discardableResult
-    static func save(_ value: String) -> Bool {
-        let query: [String: Any] = [
+    private static var baseQuery: [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = Data(value.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    }
+
+    @discardableResult
+    static func save(_ value: String) -> Result<Void, KeychainError> {
+        guard !value.isEmpty else { return .failure(.emptyValue) }
+
+        let data = Data(value.utf8)
+        let query = baseQuery
+        let attributesToUpdate: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+
+        // 先嘗試就地更新，避免先刪後寫在寫入失敗時把既有 key 清掉。
+        var status = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(addQuery as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                status = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+            }
+            guard status == errSecSuccess else {
+                return .failure(.osStatus(operation: "寫入", status: status))
+            }
+        } else if status != errSecSuccess {
+            return .failure(.osStatus(operation: "更新", status: status))
+        }
+
+        // 寫入後立刻讀回驗證，確保已持久化且目前進程可讀取。
+        switch loadResult() {
+        case .success(let stored) where stored == value:
+            return .success(())
+        case .success:
+            return .failure(.verificationFailed)
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    static func loadResult() -> Result<String?, KeychainError> {
+        var query = baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            return .success(nil)
+        }
+        guard status == errSecSuccess else {
+            return .failure(.osStatus(operation: "讀取", status: status))
+        }
+        guard let data = item as? Data,
+              let key = String(data: data, encoding: .utf8),
+              !key.isEmpty else {
+            return .failure(.invalidData)
+        }
+        return .success(key)
     }
 
     static func load() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let key = String(data: data, encoding: .utf8),
-              !key.isEmpty else { return nil }
-        return key
+        if case .success(let key) = loadResult() {
+            return key
+        }
+        return nil
     }
 
     @discardableResult
-    static func delete() -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+    static func delete() -> Result<Void, KeychainError> {
+        let status = SecItemDelete(baseQuery as CFDictionary)
+        if status == errSecSuccess || status == errSecItemNotFound {
+            return .success(())
+        }
+        return .failure(.osStatus(operation: "清除", status: status))
     }
 }
 
