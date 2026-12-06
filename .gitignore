@@ -2,3 +2,11 @@
 *.xcuserstate
 DerivedData/
 build/
+agy1.log
+agy1.err
+agy1.pid
+agy2.log
+agy2.err
+agy2.pid
+ghrefresh.log
+
