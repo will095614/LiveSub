@@ -294,7 +294,23 @@ def write_rgb_png(path: Path, width: int, height: int, rgb: bytes | bytearray) -
     path.write_bytes(png)
 
 
-def generate_asset_catalog(appiconset_dir: Path) -> None:
+def generate_asset_catalog(
+    assets_dir: Path,
+    rendered_by_size: dict[int, bytearray],
+) -> None:
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    catalog_contents = {
+        "info": {
+            "author": "xcode",
+            "version": 1,
+        }
+    }
+    (assets_dir / "Contents.json").write_text(
+        json.dumps(catalog_contents, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    appiconset_dir = assets_dir / "AppIcon.appiconset"
     appiconset_dir.mkdir(parents=True, exist_ok=True)
 
     # Remove stale PNGs not in ICON_SLOTS
@@ -303,8 +319,6 @@ def generate_asset_catalog(appiconset_dir: Path) -> None:
         if existing.name not in expected_files:
             existing.unlink()
 
-    # Cache rendered buffers by pixel size so identical sizes are only rendered once
-    rendered_by_size: dict[int, bytearray] = {}
     contents_images = []
 
     for slot in ICON_SLOTS:
@@ -337,9 +351,14 @@ def generate_asset_catalog(appiconset_dir: Path) -> None:
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    appiconset_dir = repo_root / "LiveSub" / "Assets.xcassets" / "AppIcon.appiconset"
-    generate_asset_catalog(appiconset_dir)
-    print(f"Generated {len(ICON_SLOTS)} AppIcon PNGs + Contents.json in {appiconset_dir}")
+    targets = [
+        repo_root / "LiveSub" / "Assets.xcassets",
+        repo_root / "BroadcastExtension" / "Assets.xcassets",
+    ]
+    rendered_by_size: dict[int, bytearray] = {}
+    for assets_dir in targets:
+        generate_asset_catalog(assets_dir, rendered_by_size)
+        print(f"Generated {len(ICON_SLOTS)} AppIcon PNGs + Contents.json in {assets_dir / 'AppIcon.appiconset'}")
 
 
 if __name__ == "__main__":

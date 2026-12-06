@@ -10,17 +10,28 @@ targets:
     platform: iOS
     sources:
       - LiveSub
+      - Shared
     info:
       path: LiveSub/Info.plist
       properties:
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
         NSSpeechRecognitionUsageDescription: 即時字幕翻譯需要語音辨識，將直播聲音轉成文字
         NSMicrophoneUsageDescription: 螢幕廣播需要此權限（本 App 不使用麥克風聲音，只擷取系統音訊）
         UIBackgroundModes:
           - audio
           - voip
+    entitlements:
+      path: LiveSub/LiveSub.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.will095614.LiveSub
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.will095614.LiveSub
@@ -35,6 +46,7 @@ targets:
     platform: iOS
     sources:
       - BroadcastExtension
+      - Shared
     info:
       path: BroadcastExtension/Info.plist
       properties:
@@ -43,11 +55,17 @@ targets:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
         RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    entitlements:
+      path: BroadcastExtension/BroadcastExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.will095614.LiveSub
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.will095614.LiveSub.Broadcast
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 schemes:
   LiveSub:
     build:

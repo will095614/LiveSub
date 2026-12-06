@@ -65,6 +65,11 @@ final class SessionController: ObservableObject {
         }
     }
 
+    /// 供主畫面底部停駐字幕區綁定真實 UIView，作為 PiP 進出停駐與背景浮窗的 sourceView。
+    func attachDockedSourceView(_ view: UIView) {
+        pipManager.attachDockedSourceView(view)
+    }
+
     func start(
         source: SourceLanguage,
         targetID: String,
@@ -84,6 +89,9 @@ final class SessionController: ObservableObject {
         speechErrorText = ""
         availabilityCheckTask?.cancel()
         availabilityCheckTask = nil
+
+        // 清除上一次停止寫入的 App Group 停止旗標，避免影響即將啟動的螢幕廣播。
+        BroadcastIPC.clearStopFlag()
 
         let targetLanguage = Locale.Language(identifier: targetID)
         let isSameLanguage = !source.isAutoDetect && (source.translationLanguage == targetLanguage)
@@ -121,9 +129,10 @@ final class SessionController: ObservableObject {
             return
         }
 
-        // 2. Audio Session：背景存活且不打斷 YouTube 播放
+        // 2. Audio Session + 背景靜音保活（不打斷 YouTube，並確保隱藏 PiP 或讓位期間背景不被掛起）
         do {
             try AudioSessionManager.activateForPiP()
+            AudioSessionManager.startBackgroundKeepalive()
         } catch {
             hasFatalError = true
             statusText = "Audio Session 設定失敗：\(error.localizedDescription)"
@@ -183,7 +192,7 @@ final class SessionController: ObservableObject {
             return
         }
 
-        // 5. 啟動辨識、生命週期監聽與 PiP 浮窗
+        // 5. 啟動辨識、生命週期監聽與停駐式 PiP 準備（前景停駐於底部，不彈浮窗；切到背景自動轉 PiP）
         self.speech = speech
         addLifecycleObservers()
         speech.start(
@@ -211,37 +220,27 @@ final class SessionController: ObservableObject {
         isPiPActive = false
         if source.isAutoDetect {
             statusText = speech.supportsOnDevice
-                ? "已開始（自動英日韓）：點下方廣播按鈕開始分享，再切到 YouTube"
-                : "已開始（自動英日韓，部分語言用伺服器辨識）：點下方廣播按鈕，再切到 YouTube"
+                ? "已開始（自動英日韓）：點下方廣播按鈕開始分享，切到 YouTube 時字幕將自動浮窗"
+                : "已開始（自動英日韓，部分語言用伺服器辨識）：點下方廣播按鈕，切到 YouTube 時自動浮窗"
         } else {
             statusText = speech.supportsOnDevice
-                ? "已開始：點下方廣播按鈕開始分享，再切到 YouTube"
-                : "已開始（此語言用伺服器辨識）：點下方廣播按鈕，再切到 YouTube"
+                ? "已開始：點下方廣播按鈕開始分享，切到 YouTube 時字幕將自動浮窗"
+                : "已開始（此語言用伺服器辨識）：點下方廣播按鈕，切到 YouTube 時自動浮窗"
         }
 
         pipManager.onActiveChanged = { [weak self] active in
             guard let self, self.activeSessionID == sessionID else { return }
             self.isPiPActive = active
         }
-        pipManager.onStopped = { [weak self] in
-            guard let self, self.activeSessionID == sessionID else { return }
-            self.stop()
-        }
         pipManager.onFailed = { [weak self] message in
             guard let self, self.activeSessionID == sessionID else { return }
-            self.stop(finalStatus: "浮窗啟動失敗：\(message)", isError: true)
+            self.stop(finalStatus: "浮窗初始化失敗：\(message)", isError: true)
         }
-        pipManager.start(content: SubtitleView(translator: translator))
+        pipManager.beginSession(content: SubtitleView(translator: translator))
         AppLog.session.info("Session started (source=\(source.id, privacy: .public), target=\(targetID, privacy: .public), gemini=\(geminiEnabled))")
     }
 
-    func resumePiP() {
-        guard isRunning else { return }
-        try? AudioSessionManager.activateForPiP()
-        receiver.ensureListening()
-        pipManager.resume()
-    }
-
+    /// 完整停止整個階段：通知 Broadcast Extension 結束廣播、立刻關閉 PiP、停止辨識與翻譯並停用音訊保活。
     func stop(finalStatus: String? = nil, isError: Bool = false) {
         guard isRunning else { return }
         isRunning = false
@@ -258,22 +257,27 @@ final class SessionController: ObservableObject {
         activeSessionID = stopSessionID
         removeLifecycleObservers()
 
+        // 1. 立刻通知 Broadcast Extension 結束系統螢幕廣播（App Group 旗標 + Darwin 通知 + Socket STOP 指令）
+        BroadcastIPC.requestStopBroadcast()
+        receiver.stop(notifyBroadcastStop: true)
+
+        // 2. 立刻關閉 PiP 與語音辨識
+        pipManager.stop()
+        isPiPActive = false
+
         let remainingSpeech = speech?.stop()
         speech = nil
-        receiver.stop()
 
-        statusText = finalStatus ?? "正在翻完最後字幕…"
-        AppLog.session.info("Session stopping (isError=\(isError))")
+        statusText = finalStatus ?? "正在結束…"
+        AppLog.session.info("Session stopping everything (isError=\(isError))")
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.translator.flushRemaining(finalSpeech: remainingSpeech)
             guard self.activeSessionID == stopSessionID else { return }
-            self.pipManager.stop()
-            self.isPiPActive = false
             self.isStopping = false
             AudioSessionManager.deactivate()
-            self.statusText = finalStatus ?? "已停止（廣播請點狀態列紅色指示停止）"
+            self.statusText = finalStatus ?? "已停止"
         }
     }
 
@@ -351,11 +355,13 @@ final class SessionController: ObservableObject {
                 case .began:
                     self.isInterrupted = true
                     self.statusText = "音訊暫時中斷，結束後將自動恢復…"
+                    AudioSessionManager.pauseBackgroundKeepalive()
                     self.speech?.pauseForInterruption()
                     AppLog.session.info("Audio session interruption began")
                 case .ended:
                     self.isInterrupted = false
                     try? AudioSessionManager.activateForPiP()
+                    AudioSessionManager.resumeBackgroundKeepalive()
                     self.receiver.ensureListening()
                     self.speech?.resumeAfterInterruption()
                     self.statusText = self.broadcastConnected
@@ -381,6 +387,7 @@ final class SessionController: ObservableObject {
                 switch reason {
                 case .newDeviceAvailable, .oldDeviceUnavailable, .override, .wakeFromSleep:
                     try? AudioSessionManager.activateForPiP()
+                    AudioSessionManager.resumeBackgroundKeepalive()
                     // 音訊來自 ReplayKit socket 而非麥克風，只檢查並補救異常 slot，避免無謂重啟健康辨識器
                     self.speech?.ensureHealthyAfterRouteChange()
                 default:
@@ -398,6 +405,7 @@ final class SessionController: ObservableObject {
                 guard let self, self.isRunning else { return }
                 self.isInterrupted = false
                 try? AudioSessionManager.activateForPiP()
+                AudioSessionManager.startBackgroundKeepalive()
                 self.receiver.ensureListening()
                 self.speech?.resetAfterMediaServicesReset()
             }
@@ -412,6 +420,7 @@ final class SessionController: ObservableObject {
                 guard let self, self.isRunning else { return }
                 if !self.isInterrupted {
                     try? AudioSessionManager.activateForPiP()
+                    AudioSessionManager.resumeBackgroundKeepalive()
                 }
                 self.receiver.ensureListening()
             }

@@ -67,7 +67,7 @@ final class AudioReceiver {
         }
     }
 
-    func stop() {
+    func stop(notifyBroadcastStop: Bool = false) {
         queue.sync {
             isRunning = false
             listenerRetryWorkItem?.cancel()
@@ -82,8 +82,20 @@ final class AudioReceiver {
             }
             if let conn = activeConnection {
                 conn.stateUpdateHandler = nil
-                conn.cancel()
                 activeConnection = nil
+                if notifyBroadcastStop {
+                    // 先送出 4-byte "STOP" 控制指令給 Broadcast Extension，再於送達或短暫逾時後關閉連線。
+                    let cleanupWork = DispatchWorkItem {
+                        conn.cancel()
+                    }
+                    queue.asyncAfter(deadline: .now() + 0.25, execute: cleanupWork)
+                    conn.send(content: BroadcastIPC.socketStopCommand, completion: .contentProcessed { _ in
+                        cleanupWork.cancel()
+                        conn.cancel()
+                    })
+                } else {
+                    conn.cancel()
+                }
             }
             receiveBuffer.removeAll(keepingCapacity: false)
             readOffset = 0

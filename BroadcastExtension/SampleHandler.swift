@@ -23,6 +23,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var isReady = false
     private var inFlightSends = 0
     private var activeConnection: NWConnection?
+    private var broadcastStartTimestamp: TimeInterval = 0
+    private var didRequestFinish = false
+    private var lastAppGroupFlagCheck: CFAbsoluteTime = 0
+    private var stopObserver: BroadcastIPC.DarwinStopObserver?
 
     // 僅在 networkQueue 上存取
     private var reconnectWorkItem: DispatchWorkItem?
@@ -45,6 +49,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     )!
 
     deinit {
+        stopObserver?.invalidate()
+        stopObserver = nil
         activeConnection?.stateUpdateHandler = nil
         activeConnection?.cancel()
         reconnectWorkItem?.cancel()
@@ -53,12 +59,29 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         logger.info("Broadcast started")
-        stateLock.withLock {
+        let startTime = Date().timeIntervalSince1970
+        let observer = BroadcastIPC.DarwinStopObserver { [weak self] in
+            self?.handleHostStopRequest(source: "darwin")
+        }
+        let previousObserver: BroadcastIPC.DarwinStopObserver? = stateLock.withLock {
+            let prev = stopObserver
+            stopObserver = observer
+            broadcastStartTimestamp = startTime
+            didRequestFinish = false
+            lastAppGroupFlagCheck = 0
             isBroadcastActive = true
             isPaused = false
             isReady = false
             inFlightSends = 0
+            return prev
         }
+        previousObserver?.invalidate()
+
+        if BroadcastIPC.isStopRequested(since: startTime) {
+            handleHostStopRequest(source: "appGroup-start")
+            return
+        }
+
         networkQueue.async { [weak self] in
             guard let self else { return }
             self.reconnectDelay = Self.initialReconnectDelay
@@ -93,15 +116,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastFinished() {
         logger.info("Broadcast finished")
-        let oldConn: NWConnection? = stateLock.withLock {
+        let (oldConn, oldObserver): (NWConnection?, BroadcastIPC.DarwinStopObserver?) = stateLock.withLock {
             isBroadcastActive = false
             isPaused = false
             isReady = false
             inFlightSends = 0
+            didRequestFinish = false
             let conn = activeConnection
             activeConnection = nil
-            return conn
+            let obs = stopObserver
+            stopObserver = nil
+            return (conn, obs)
         }
+        oldObserver?.invalidate()
         oldConn?.stateUpdateHandler = nil
         oldConn?.cancel()
 
@@ -124,6 +151,21 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer,
                                       with sampleBufferType: RPSampleBufferType) {
+        // 定期檢查 App Group 停止旗標（每 ~0.4 秒一次，避免在音訊回呼高頻存取 UserDefaults）
+        let flagCheckTarget: TimeInterval? = stateLock.withLock {
+            guard isBroadcastActive, !didRequestFinish else { return nil }
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastAppGroupFlagCheck >= 0.40 {
+                lastAppGroupFlagCheck = now
+                return broadcastStartTimestamp
+            }
+            return nil
+        }
+        if let startTimestamp = flagCheckTarget, BroadcastIPC.isStopRequested(since: startTimestamp) {
+            handleHostStopRequest(source: "appGroup")
+            return
+        }
+
         guard sampleBufferType == .audioApp else { return }
 
         // 尚未連線或傳送佇列已滿時直接丟棄，不轉換也不堆積記憶體（避免超過 50MB 上限）
@@ -193,6 +235,63 @@ final class SampleHandler: RPBroadcastSampleHandler {
             self.handleConnectionStateOnNetworkQueue(conn, state: state)
         }
         conn.start(queue: networkQueue)
+        startControlReceiveLoopOnNetworkQueue(conn)
+    }
+
+    private func startControlReceiveLoopOnNetworkQueue(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { [weak self, weak conn] data, _, isComplete, error in
+            guard let self, let conn else { return }
+            let isCurrent = self.stateLock.withLock { self.activeConnection === conn && self.isBroadcastActive }
+            guard isCurrent else { return }
+
+            if let data, !data.isEmpty, data.range(of: BroadcastIPC.socketStopCommand) != nil {
+                self.handleHostStopRequest(source: "socket")
+                return
+            }
+            if error != nil || isComplete {
+                return
+            }
+            self.startControlReceiveLoopOnNetworkQueue(conn)
+        }
+    }
+
+    private func handleHostStopRequest(source: String) {
+        let (shouldFinish, oldConn, oldObserver): (Bool, NWConnection?, BroadcastIPC.DarwinStopObserver?) = stateLock.withLock {
+            guard isBroadcastActive, !didRequestFinish else { return (false, nil, nil) }
+            didRequestFinish = true
+            isBroadcastActive = false
+            isPaused = false
+            isReady = false
+            inFlightSends = 0
+            let conn = activeConnection
+            activeConnection = nil
+            let obs = stopObserver
+            stopObserver = nil
+            return (true, conn, obs)
+        }
+        guard shouldFinish else { return }
+
+        logger.info("Host requested broadcast stop (source=\(source, privacy: .public))")
+        oldObserver?.invalidate()
+        oldConn?.stateUpdateHandler = nil
+        oldConn?.cancel()
+
+        networkQueue.async { [weak self] in
+            self?.reconnectWorkItem?.cancel()
+            self?.reconnectWorkItem = nil
+        }
+
+        let stopError = NSError(
+            domain: "com.will095614.LiveSub.Broadcast",
+            code: 0,
+            userInfo: [
+                NSLocalizedDescriptionKey: "LiveSub 已停止即時字幕",
+                NSLocalizedFailureReasonErrorKey: "使用者已停止即時字幕翻譯",
+            ]
+        )
+        DispatchQueue.main.async { [weak self] in
+            self?.finishBroadcastWithError(stopError)
+        }
     }
 
     private func handleConnectionStateOnNetworkQueue(_ conn: NWConnection, state: NWConnection.State) {

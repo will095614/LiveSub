@@ -32,61 +32,90 @@ private struct EngineStatusBadge: View {
     }
 }
 
-private struct CurrentSubtitleSection: View {
+/// 獨立觀察自動偵測語言標籤，避免高頻字幕更新重繪整個設定 Form。
+private struct DetectedLanguageBadge: View {
     @ObservedObject var translator: Translator
 
     var body: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 8) {
-                if translator.isAutoDetectMode && !translator.detectedLanguageDisplayName.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "waveform")
-                            .font(.caption2.weight(.semibold))
-                            .accessibilityHidden(true)
-                        Text("偵測語言：\(translator.detectedLanguageDisplayName)")
-                            .font(.caption.weight(.medium))
-                    }
-                    .foregroundStyle(.blue)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.blue.opacity(0.12), in: Capsule())
-                }
-
-                if !translator.latestOriginal.isEmpty {
-                    Text(translator.latestOriginal)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if translator.latestTranslated.isEmpty {
-                    Text("等待字幕…")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                } else {
-                    Text(translator.latestTranslated)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        if translator.isAutoDetectMode && !translator.detectedLanguageDisplayName.isEmpty {
+            HStack(spacing: 4) {
+                Image(systemName: "waveform")
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+                Text(translator.detectedLanguageDisplayName)
+                    .font(.caption2.weight(.semibold))
             }
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(subtitleAccessibilityLabel)
-        } header: {
-            Text("目前字幕")
+            .foregroundStyle(.blue)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Color.blue.opacity(0.14), in: Capsule())
         }
     }
+}
 
-    private var subtitleAccessibilityLabel: String {
-        if translator.latestTranslated.isEmpty {
-            return "目前字幕：等待字幕"
+/// 將 SwiftUI 底部停駐區橋接至 UIKit `DockedPiPContainerView`，作為 PiP 的 `activeVideoCallSourceView`。
+private struct DockedPiPSourceRepresentable: UIViewRepresentable {
+    let onLayoutReady: (UIView) -> Void
+
+    func makeUIView(context: Context) -> DockedPiPContainerView {
+        let view = DockedPiPContainerView()
+        view.onLayoutReady = onLayoutReady
+        return view
+    }
+
+    func updateUIView(_ uiView: DockedPiPContainerView, context: Context) {
+        uiView.onLayoutReady = onLayoutReady
+    }
+}
+
+/// 前景執行期間固定停駐於 App 底部的字幕區域（如 YouTube / Bilibili / Netflix 停駐式播放器）：
+/// 切出 App 時系統會由此停駐區自動彈出 PiP 浮窗，返回 App 時則平滑停駐回此處。
+private struct DockedSubtitleBar: View {
+    @ObservedObject var session: SessionController
+
+    private static let aspectRatio = PiPManager.preferredPiPSize.width / PiPManager.preferredPiPSize.height
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(session.broadcastConnected ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text("即時字幕")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                DetectedLanguageBadge(translator: session.translator)
+                Spacer(minLength: 4)
+                Label("切出自動浮窗", systemImage: "pip")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            ZStack {
+                SubtitleView(translator: session.translator)
+                DockedPiPSourceRepresentable { view in
+                    session.attachDockedSourceView(view)
+                }
+            }
+            .frame(maxWidth: 460)
+            .aspectRatio(Self.aspectRatio, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(0.16), radius: 10, x: 0, y: 4)
         }
-        if !translator.latestOriginal.isEmpty {
-            return "目前字幕：\(translator.latestTranslated)，原文：\(translator.latestOriginal)"
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+        .overlay(alignment: .top) {
+            Divider()
         }
-        return "目前字幕：\(translator.latestTranslated)"
     }
 }
 
@@ -251,16 +280,16 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 sessionControlSection
-
-                if session.isRunning {
-                    CurrentSubtitleSection(translator: session.translator)
-                }
-
                 languageSection
                 displayModeSection
                 translationEngineSection
             }
             .formStyle(.grouped)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if session.isRunning {
+                    DockedSubtitleBar(session: session)
+                }
+            }
             .navigationTitle("LiveSub 即時字幕")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -393,26 +422,16 @@ struct ContentView: View {
                 }
                 .padding(.vertical, 2)
 
-                if !session.isPiPActive {
-                    Button {
-                        session.resumePiP()
-                    } label: {
-                        Label("重新顯示字幕浮窗", systemImage: "pip.enter")
-                            .font(.body.weight(.medium))
-                    }
-                    .accessibilityHint("重新開啟子母畫面字幕浮窗")
-                }
-
                 HStack(alignment: .top, spacing: 12) {
                     StepBadge(number: 3, tint: .secondary)
-                    Text("切到 YouTube 開直播，字幕浮窗會浮在上面")
+                    Text("切到 YouTube 開直播，底部字幕會自動變成浮窗；回到 App 會自動停駐回底部")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.vertical, 2)
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("步驟 3：切到 YouTube 開直播，字幕浮窗會浮在上面")
+                .accessibilityLabel("步驟 3：切到 YouTube 開直播，底部字幕會自動變成浮窗；回到 App 會自動停駐回底部")
 
                 Button(role: .destructive) {
                     session.stop()
@@ -422,7 +441,7 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel("停止即時字幕翻譯")
-                .accessibilityHint("結束辨識並關閉字幕浮窗")
+                .accessibilityHint("停止螢幕廣播、語音辨識、翻譯並關閉字幕浮窗")
             } else {
                 Button {
                     focusedField = nil
@@ -457,7 +476,7 @@ struct ContentView: View {
                 .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                 .disabled(session.isStarting || session.isStopping)
                 .accessibilityLabel(session.isStarting ? "啟動翻譯中" : "步驟 1：開始翻譯")
-                .accessibilityHint("啟動語音辨識、音訊接收與子母畫面字幕浮窗")
+                .accessibilityHint("啟動語音辨識、音訊接收與底部即時字幕")
             }
         } header: {
             Text("即時字幕")
@@ -472,9 +491,9 @@ struct ContentView: View {
             tint: session.broadcastConnected ? .green : .orange
         )
         let pipPill = StatusPill(
-            icon: session.isPiPActive ? "pip.fill" : "pip",
-            text: session.isPiPActive ? "浮窗顯示中" : "浮窗待恢復",
-            tint: session.isPiPActive ? .blue : .secondary
+            icon: "dock.rectangle",
+            text: "底部停駐・背景浮窗",
+            tint: .blue
         )
         let enginePill = EngineStatusBadge(translator: session.translator)
 
@@ -546,9 +565,9 @@ struct ContentView: View {
             }
             .accessibilityLabel("字幕浮窗顯示模式")
         } header: {
-            Text("浮窗顯示")
+            Text("字幕顯示")
         } footer: {
-            Text("可於字幕播放中即時切換；浮窗也會依直向／橫向自動調整比例。")
+            Text("可於翻譯進行中即時切換底部與浮窗的顯示模式。")
         }
     }
 

@@ -43,7 +43,8 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         var weightedConfidence: Float?
         var normalizedUnits: Double = 0
         var nlMatch: Double = 1.0
-        var scriptConsistency: Double = 1.0
+        var scriptPrior: Double = 1.0
+        var scriptProfile: ScriptProfile = .empty
         var isTinyFragment = false
         var endsWithTerminalPunctuation = false
         var isFinalizedForUtterance = false
@@ -66,7 +67,8 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             weightedConfidence = nil
             normalizedUnits = 0
             nlMatch = 1.0
-            scriptConsistency = 1.0
+            scriptPrior = 1.0
+            scriptProfile = .empty
             isTinyFragment = false
             endsWithTerminalPunctuation = false
             isFinalizedForUtterance = false
@@ -91,19 +93,36 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         let trimmedText: String
         let acousticConfidence: Float?
         let nlMatch: Double
-        let scriptConsistency: Double
+        let scriptPrior: Double
         let normalizedUnits: Double
         let totalScore: Double
     }
 
     private struct ScriptProfile {
+        static let empty = ScriptProfile(
+            hanCount: 0,
+            hiraganaCount: 0,
+            katakanaCount: 0,
+            hangulSyllableCount: 0,
+            hangulJamoCount: 0,
+            latinCount: 0,
+            wordCount: 0,
+            totalLetters: 0,
+            compactCharCount: 0
+        )
+
         let hanCount: Int
-        let kanaCount: Int
-        let hangulCount: Int
+        let hiraganaCount: Int
+        let katakanaCount: Int
+        let hangulSyllableCount: Int
+        let hangulJamoCount: Int
         let latinCount: Int
+        let wordCount: Int
         let totalLetters: Int
         let compactCharCount: Int
 
+        var kanaCount: Int { hiraganaCount + katakanaCount }
+        var hangulCount: Int { hangulSyllableCount + hangulJamoCount }
         var kanaRatio: Double { totalLetters > 0 ? Double(kanaCount) / Double(totalLetters) : 0 }
         var hangulRatio: Double { totalLetters > 0 ? Double(hangulCount) / Double(totalLetters) : 0 }
         var latinRatio: Double { totalLetters > 0 ? Double(latinCount) / Double(totalLetters) : 0 }
@@ -133,6 +152,8 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
     private var utteranceStartTime: Date?
     private var lastPublishedPartial: SpeechTranscript?
     private var activeLanguageCode: String?
+    /// 單句鎖定語言：該句一旦達到鎖定門檻即鎖定至整句結束，避免句中跳動；每句結算後重設。
+    private var lockedUtteranceLanguageCode: String?
     private var autoStrategy: AutoStrategy = .parallelAll
     private var challengerErrorStreak = 0
     private var activeChallengerCode: String?
@@ -227,6 +248,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             self.lastAudioReceivedTime = .distantPast
             self.utteranceStartTime = nil
             self.lastPublishedPartial = nil
+            self.lockedUtteranceLanguageCode = nil
             self.autoStrategy = .parallelAll
             self.challengerErrorStreak = 0
             self.activeChallengerCode = nil
@@ -271,6 +293,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
 
             utteranceStartTime = nil
             lastPublishedPartial = nil
+            lockedUtteranceLanguageCode = nil
             speechActivitySince = nil
             clearRingBufferOnQueue()
 
@@ -316,6 +339,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             }
             self.utteranceStartTime = nil
             self.lastPublishedPartial = nil
+            self.lockedUtteranceLanguageCode = nil
             self.speechActivitySince = nil
             for slot in self.slots {
                 slot.cancelTask()
@@ -559,7 +583,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             if let conf = primarySlot.weightedConfidence, conf < 0.52 {
                 return true
             }
-            return primarySlot.nlMatch < 0.45
+            return primarySlot.scriptPrior < 0.45 || primarySlot.nlMatch < 0.45
         }()
 
         if (primarySilent || primaryWeak) && activeChallengerCode == nil {
@@ -617,12 +641,19 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             return
         }
 
-        guard let leading = selectWinningCandidateOnQueue(isFinal: false) else { return }
+        let now = Date()
+        let silence = now.timeIntervalSince(mostRecentUpdate)
+
+        guard let leading = selectWinningCandidateOnQueue(isFinal: false) else {
+            // 初期精準暖機視窗尚未發佈 partial 時，若靜音已達結算門檻仍應結算短句，避免殘留卡住。
+            if silence >= 1.60 {
+                finishUtteranceOnQueue()
+            }
+            return
+        }
         let trimmed = leading.trimmedText
         guard !trimmed.isEmpty else { return }
 
-        let now = Date()
-        let silence = now.timeIntervalSince(mostRecentUpdate)
         let startRef = utteranceStartTime ?? leading.slot.utteranceStartTime ?? now
         let duration = now.timeIntervalSince(startRef)
 
@@ -678,6 +709,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         finalGraceWorkItem = nil
         utteranceStartTime = nil
         lastPublishedPartial = nil
+        lockedUtteranceLanguageCode = nil
         speechActivitySince = nil
 
         if isAutoDetectMode && autoStrategy == .primaryWithChallengers {
@@ -798,12 +830,12 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             if activeCount > 0 && allFinalized {
                 finishUtteranceOnQueue()
             } else if finalGraceWorkItem == nil {
-                // 等待其他辨識器短暫收斂（0.25s），讓整句只做一次統一仲裁、避免重複吐句。
+                // 正確性優先：等待其他辨識器收斂（0.45s）以取得完整文字與真實聲學信心，再做整句仲裁。
                 let item = DispatchWorkItem { [weak self] in
                     self?.finishUtteranceOnQueue()
                 }
                 finalGraceWorkItem = item
-                queue.asyncAfter(deadline: .now() + 0.25, execute: item)
+                queue.asyncAfter(deadline: .now() + 0.45, execute: item)
             }
             return
         }
@@ -944,7 +976,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 trimmedText: slot.trimmedText,
                 acousticConfidence: slot.weightedConfidence,
                 nlMatch: 1.0,
-                scriptConsistency: 1.0,
+                scriptPrior: 1.0,
                 normalizedUnits: slot.normalizedUnits,
                 totalScore: 1.0
             )
@@ -952,42 +984,80 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
 
         var freshestTime = Date.distantPast
         var maxUnits = 1.0
-        var nonEmptyCount = 0
+        var nonEmptySlots: [RecognizerSlot] = []
+        nonEmptySlots.reserveCapacity(slots.count)
+        var anyHasAcousticConfidence = false
 
         for slot in slots where !slot.trimmedText.isEmpty {
-            nonEmptyCount += 1
+            nonEmptySlots.append(slot)
             if slot.lastUpdateTime > freshestTime {
                 freshestTime = slot.lastUpdateTime
             }
             if slot.normalizedUnits > maxUnits {
                 maxUnits = slot.normalizedUnits
             }
+            if slot.weightedConfidence != nil {
+                anyHasAcousticConfidence = true
+            }
         }
-        guard nonEmptyCount > 0 else { return nil }
+        guard !nonEmptySlots.isEmpty else { return nil }
+
+        // 跨辨識器文字系統先驗（Script Prior）：
+        // 若日／韓辨識器也輸出純拉丁字母，代表音訊高度可能是英文；
+        // 若日文出現假名、韓文出現韓文字母，對應語言獲得明確腳本先驗支持。
+        let nonEnglishLatinEvidenceCount = nonEmptySlots.filter { slot in
+            slot.languageCode != "en"
+                && slot.scriptProfile.latinCount >= 3
+                && slot.scriptProfile.latinRatio >= 0.72
+                && slot.scriptProfile.kanaCount == 0
+                && slot.scriptProfile.hangulCount == 0
+        }.count
+        let enSlot = nonEmptySlots.first { $0.languageCode == "en" }
+        let enWeakOrEmpty = (enSlot == nil)
+            || ((enSlot?.normalizedUnits ?? 0) < 5.0 && (enSlot?.nlMatch ?? 0) < 0.55)
+
+        // 統一計分尺度：避免無 acoustic confidence 的 slot 因改用較高基準公式而反超有真實信心的辨識器。
+        let neutralAcousticPrior: Double = anyHasAcousticConfidence ? 0.54 : 0.65
 
         var scored: [CandidateScore] = []
-        scored.reserveCapacity(nonEmptyCount)
+        scored.reserveCapacity(nonEmptySlots.count)
 
-        for slot in slots where !slot.trimmedText.isEmpty {
+        for slot in nonEmptySlots {
             let units = slot.normalizedUnits
             let relativeRichness = min(1.0, units / maxUnits)
             let confidence = slot.weightedConfidence
+            let effectiveAcoustic = confidence.map { Double($0) } ?? neutralAcousticPrior
 
-            var score: Double
-            if let conf = confidence {
-                // 辨識信心為主（0.65），NaturalLanguage 語種驗證為輔（0.25），內容完整度（0.10）
-                score = 0.65 * Double(conf) + 0.25 * slot.nlMatch + 0.10 * relativeRichness
-            } else {
-                // Partial 早期常無 segment confidence（皆為 0），改以 NL 驗證 + 文字系統一致性 + 完整度評估
-                score = 0.65 * slot.nlMatch + 0.25 * slot.scriptConsistency + 0.10 * relativeRichness
+            var crossSlotScriptBonus = 0.0
+            switch slot.languageCode {
+            case "en":
+                if slot.scriptPrior >= 0.80 && nonEnglishLatinEvidenceCount > 0 {
+                    crossSlotScriptBonus = min(0.14, 0.09 * Double(nonEnglishLatinEvidenceCount))
+                }
+            case "ja":
+                if slot.scriptProfile.hiraganaCount > 0 && enWeakOrEmpty {
+                    crossSlotScriptBonus = 0.05
+                }
+            case "ko":
+                if slot.scriptProfile.hangulSyllableCount > 0 && enWeakOrEmpty {
+                    crossSlotScriptBonus = 0.05
+                }
+            default:
+                break
             }
 
-            // 明顯與目標語種腳本衝突（例如韓文或日文辨識器吐出整段純英文，或跨語系文字混入）時扣分
-            if slot.scriptConsistency < 0.35 {
-                score -= 0.18
+            var score = 0.40 * effectiveAcoustic
+                + 0.30 * slot.scriptPrior
+                + 0.18 * slot.nlMatch
+                + 0.12 * relativeRichness
+                + crossSlotScriptBonus
+
+            // 明顯與目標語種腳本衝突（例如日／韓辨識器輸出純拉丁，或英文辨識器夾雜假名／韓文）時強力扣分
+            if slot.scriptPrior < 0.35 {
+                score -= 0.20
             }
 
-            // 若該辨識器已停滯超過 1.8 秒，而其他辨識器仍在持續更新且字數明顯較長，給予停滯懲罰
+            // 若該辨識器已停滯超過 1.8 秒，而其他辨識器仍在持續輸出且字數明顯較長，給予停滯懲罰
             if freshestTime.timeIntervalSince(slot.lastUpdateTime) > 1.8 && relativeRichness < 0.65 {
                 score -= 0.15
             }
@@ -997,86 +1067,164 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 trimmedText: slot.trimmedText,
                 acousticConfidence: confidence,
                 nlMatch: slot.nlMatch,
-                scriptConsistency: slot.scriptConsistency,
+                scriptPrior: slot.scriptPrior,
                 normalizedUnits: units,
                 totalScore: score
             ))
         }
 
-        guard let bestOverall = scored.max(by: { $0.totalScore < $1.totalScore }) else { return nil }
+        let sortedCandidates = scored.sorted { $0.totalScore > $1.totalScore }
+        guard let bestOverall = sortedCandidates.first else { return nil }
+        let runnerUp = sortedCandidates.count >= 2 ? sortedCandidates[1] : nil
 
-        // 尚未鎖定語言（Session 首句）：挑最高分，等文字夠長或結算時再鎖定 activeLanguageCode
+        let now = Date()
+        let utteranceAge = utteranceStartTime.map { now.timeIntervalSince($0) } ?? 0
+
+        // 1. Per-sentence lock-in（單句鎖定）：本句一旦鎖定語言，句中不再來回跳動。
+        if let lockedCode = lockedUtteranceLanguageCode,
+           let lockedCandidate = scored.first(where: { $0.slot.languageCode == lockedCode }) {
+            if !isFinal {
+                return lockedCandidate
+            }
+            // 結算時僅在鎖定語言出現嚴重腳本矛盾且挑戰者以懸殊差距勝出時才解除鎖定。
+            if lockedCandidate.scriptPrior < 0.25,
+               bestOverall.slot.languageCode != lockedCode,
+               bestOverall.scriptPrior >= 0.80,
+               (bestOverall.totalScore - lockedCandidate.totalScore) >= 0.25 {
+                lockedUtteranceLanguageCode = bestOverall.slot.languageCode
+                activeLanguageCode = bestOverall.slot.languageCode
+                return bestOverall
+            }
+            activeLanguageCode = lockedCode
+            return lockedCandidate
+        }
+
+        // 2. Session 首句（尚未建立黏著語言）：正確性優先，短暫暖機待多路辨識器回應後再決定並鎖定。
         guard let incumbentCode = activeLanguageCode else {
-            if isFinal || bestOverall.normalizedUnits >= 6.0 {
-                if bestOverall.nlMatch >= 0.55 || isFinal {
-                    activeLanguageCode = bestOverall.slot.languageCode
-                }
+            if !isFinal {
+                let enoughConsensus = (nonEmptySlots.count >= 2 && utteranceAge >= 0.35)
+                    || utteranceAge >= 0.65
+                    || (bestOverall.normalizedUnits >= 14.0 && bestOverall.scriptPrior >= 0.85)
+                guard enoughConsensus else { return nil }
+            }
+
+            let marginOverSecond = runnerUp.map { bestOverall.totalScore - $0.totalScore } ?? 1.0
+            if isFinal {
+                activeLanguageCode = bestOverall.slot.languageCode
+                lockedUtteranceLanguageCode = bestOverall.slot.languageCode
+            } else if bestOverall.normalizedUnits >= 11.0
+                && bestOverall.scriptPrior >= 0.75
+                && bestOverall.nlMatch >= 0.62
+                && (marginOverSecond >= 0.08 || (nonEmptySlots.count == 1 && utteranceAge >= 0.75)) {
+                activeLanguageCode = bestOverall.slot.languageCode
+                lockedUtteranceLanguageCode = bestOverall.slot.languageCode
             }
             return bestOverall
         }
 
         let incumbent = scored.first { $0.slot.languageCode == incumbentCode }
-        let bestChallenger = scored
-            .filter { $0.slot.languageCode != incumbentCode }
-            .max { $0.totalScore < $1.totalScore }
+        let bestChallenger = sortedCandidates.first { $0.slot.languageCode != incumbentCode }
 
-        // 若目前鎖定語言本句完全沒辨識出文字，挑戰者需具備足夠長度與語種驗證才允許切換
+        // 3. 現任黏著語言本句尚未產生文字：等待暖機與足夠證據，避免搶先閃現錯誤語種。
         guard let inc = incumbent else {
             guard let challenger = bestChallenger else { return nil }
             if isFinal {
                 activeLanguageCode = challenger.slot.languageCode
+                lockedUtteranceLanguageCode = challenger.slot.languageCode
                 return challenger
             }
-            let minUnits = 7.0
-            let confOK = challenger.acousticConfidence.map { $0 >= 0.35 } ?? true
-            if challenger.normalizedUnits >= minUnits && challenger.nlMatch >= 0.60 && confOK {
-                activeLanguageCode = challenger.slot.languageCode
+            let confOK = challenger.acousticConfidence.map { $0 >= 0.45 } ?? true
+            if utteranceAge >= 0.65
+                && challenger.normalizedUnits >= 9.0
+                && challenger.scriptPrior >= 0.75
+                && challenger.nlMatch >= 0.62
+                && confOK {
+                lockedUtteranceLanguageCode = challenger.slot.languageCode
+                if challenger.normalizedUnits >= 12.0 {
+                    activeLanguageCode = challenger.slot.languageCode
+                }
                 return challenger
             }
-            // 尚未達到切語門檻前，暫不急著切語鎖定，但仍可顯示挑戰者 partial（避免空白）
-            return challenger.normalizedUnits >= 4.0 ? challenger : nil
+            return nil
         }
 
         guard let challenger = bestChallenger else {
+            if isFinal || (inc.normalizedUnits >= 10.0 && inc.scriptPrior >= 0.70 && inc.nlMatch >= 0.55 && utteranceAge >= 0.50) {
+                lockedUtteranceLanguageCode = inc.slot.languageCode
+            }
             return inc
         }
 
-        // Hysteresis（遲滯門檻）：必須明顯勝出才切換語言，防止辨識器之間來回閃爍。
-        let scoreMargin = isFinal ? 0.10 : 0.14
-        let confidenceMargin: Float = isFinal ? 0.06 : 0.08
-        let minChallengerNL = isFinal ? 0.50 : 0.58
-        let minChallengerUnits = isFinal ? 4.0 : 6.5
+        // 4. Sticky switching（黏著切換）：現任語言保留整句，除非挑戰者以明確差距勝出（正確性優先於切換速度）。
+        let scoreMargin = isFinal ? 0.14 : 0.18
+        let confidenceMargin: Float = isFinal ? 0.08 : 0.10
+        let minChallengerNL = isFinal ? 0.55 : 0.62
+        let minChallengerScript = isFinal ? 0.72 : 0.75
+        let minChallengerUnits = isFinal ? 6.0 : 9.0
+        let scoreDiff = challenger.totalScore - inc.totalScore
 
         var shouldSwitch = false
-        if challenger.normalizedUnits >= minChallengerUnits && challenger.nlMatch >= minChallengerNL {
+        if challenger.normalizedUnits >= minChallengerUnits
+            && challenger.scriptPrior >= minChallengerScript
+            && challenger.nlMatch >= minChallengerNL {
             if let challConf = challenger.acousticConfidence, let incConf = inc.acousticConfidence {
-                // 雙方皆有真實辨識信心：要求信心差距與綜合分數同時達標
-                if (challConf - incConf) >= confidenceMargin
-                    && (challenger.totalScore - inc.totalScore) >= scoreMargin {
+                // 雙方皆有真實聲學信心：信心差距與綜合分數須同時明確勝出
+                if challConf >= 0.55
+                    && (challConf - incConf) >= confidenceMargin
+                    && scoreDiff >= scoreMargin {
                     shouldSwitch = true
                 }
             } else if let challConf = challenger.acousticConfidence, inc.acousticConfidence == nil {
-                // 挑戰者已有穩定高信心，而現任無信心且分數明顯落後
-                if challConf >= 0.72 && (challenger.totalScore - inc.totalScore) >= (scoreMargin + 0.04) {
+                // 僅挑戰者已有穩定高聲學信心且綜合分數大幅領先
+                if challConf >= 0.75 && scoreDiff >= (scoreMargin + 0.04) {
                     shouldSwitch = true
                 }
-            } else if challenger.acousticConfidence == nil && inc.acousticConfidence == nil {
-                // Partial 早期兩邊都還沒有 segment confidence：僅在現任明顯語種不符、挑戰者高度吻合且完整時才切換
+            } else if challenger.acousticConfidence == nil, let incConf = inc.acousticConfidence {
+                // 僅現任有真實信心：除非現任信心極低或腳本矛盾，否則不於 partial 階段切換
                 if isFinal {
-                    if (challenger.totalScore - inc.totalScore) >= scoreMargin {
+                    if scoreDiff >= (scoreMargin + 0.06) && (incConf < 0.50 || inc.scriptPrior < 0.35) {
                         shouldSwitch = true
                     }
-                } else if inc.nlMatch < 0.35
-                    && challenger.nlMatch >= 0.80
-                    && challenger.normalizedUnits >= max(8.0, inc.normalizedUnits * 1.25) {
+                } else if (incConf < 0.40 || inc.scriptPrior < 0.30)
+                    && scoreDiff >= (scoreMargin + 0.08)
+                    && challenger.scriptPrior >= 0.85 {
+                    shouldSwitch = true
+                }
+            } else {
+                // 兩邊皆尚無聲學信心：要求明確腳本／語種優勢與充足長度
+                if isFinal {
+                    if scoreDiff >= scoreMargin
+                        && (inc.scriptPrior < 0.55
+                            || inc.nlMatch < 0.55
+                            || challenger.normalizedUnits >= max(8.0, inc.normalizedUnits * 1.35)) {
+                        shouldSwitch = true
+                    }
+                } else if utteranceAge >= 0.65
+                    && challenger.scriptPrior >= 0.82
+                    && challenger.nlMatch >= 0.72
+                    && challenger.normalizedUnits >= max(10.0, inc.normalizedUnits * 1.40)
+                    && (inc.scriptPrior < 0.45 || inc.nlMatch < 0.45 || scoreDiff >= 0.24) {
                     shouldSwitch = true
                 }
             }
         }
 
         if shouldSwitch {
-            activeLanguageCode = challenger.slot.languageCode
+            lockedUtteranceLanguageCode = challenger.slot.languageCode
+            if isFinal || challenger.normalizedUnits >= 12.0 {
+                activeLanguageCode = challenger.slot.languageCode
+            }
             return challenger
+        }
+
+        // 現任守住本句：達到成熟門檻後即鎖定本句語言，防止句中雜訊干擾。
+        if isFinal
+            || (inc.normalizedUnits >= 10.0
+                && inc.scriptPrior >= 0.70
+                && inc.nlMatch >= 0.55
+                && utteranceAge >= 0.50
+                && scoreDiff <= 0.04) {
+            lockedUtteranceLanguageCode = inc.slot.languageCode
         }
         return inc
     }
@@ -1089,13 +1237,15 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         guard !trimmed.isEmpty else {
             slot.normalizedUnits = 0
             slot.nlMatch = 1.0
-            slot.scriptConsistency = 1.0
+            slot.scriptPrior = 1.0
+            slot.scriptProfile = .empty
             slot.isTinyFragment = false
             slot.endsWithTerminalPunctuation = false
             return
         }
 
         let script = Self.analyzeScript(trimmed)
+        slot.scriptProfile = script
         let endsTerminal = Self.endsWithTerminalPunctuation(trimmed)
         slot.endsWithTerminalPunctuation = endsTerminal
         slot.isTinyFragment = Self.isTinyFragment(
@@ -1108,7 +1258,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         let hangul = Double(script.hangulCount)
         let latin = Double(script.latinCount)
         let other = Double(max(0, script.compactCharCount - script.totalLetters))
-        slot.normalizedUnits = cjk * 3.2 + hangul * 2.6 + latin + other
+        slot.normalizedUnits = cjk * 2.5 + hangul * 2.2 + latin + other
 
         if isAutoDetectMode {
             let validation = languageValidationScoreOnQueue(
@@ -1117,10 +1267,10 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 expectedLanguage: slot.languageCode
             )
             slot.nlMatch = validation.nlMatch
-            slot.scriptConsistency = validation.scriptConsistency
+            slot.scriptPrior = validation.scriptPrior
         } else {
             slot.nlMatch = 1.0
-            slot.scriptConsistency = 1.0
+            slot.scriptPrior = 1.0
         }
     }
 
@@ -1128,78 +1278,117 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         text: String,
         script: ScriptProfile,
         expectedLanguage: String
-    ) -> (nlMatch: Double, scriptConsistency: Double) {
+    ) -> (nlMatch: Double, scriptPrior: Double) {
+        // 先做無限制語種偵測（可有效識別英文辨識器對日／韓發音幻覺出的羅馬拼音／偽英文），再做英日韓三語限制偵測。
+        nlRecognizer.reset()
+        nlRecognizer.languageConstraints = []
+        nlRecognizer.processString(text)
+        let unconstrained = nlRecognizer.languageHypotheses(withMaximum: 5)
+
         nlRecognizer.reset()
         nlRecognizer.languageConstraints = Self.autoLanguageConstraints
         nlRecognizer.processString(text)
-        let hypotheses = nlRecognizer.languageHypotheses(withMaximum: 3)
+        let constrained = nlRecognizer.languageHypotheses(withMaximum: 3)
 
-        let enProb = hypotheses[.english] ?? 0
-        let jaProb = hypotheses[.japanese] ?? 0
-        let koProb = hypotheses[.korean] ?? 0
+        let unEn = unconstrained[.english] ?? 0
+        let unJa = unconstrained[.japanese] ?? 0
+        let unKo = unconstrained[.korean] ?? 0
+        let cEn = constrained[.english] ?? 0
+        let cJa = constrained[.japanese] ?? 0
+        let cKo = constrained[.korean] ?? 0
 
         switch expectedLanguage {
         case "ja":
-            let consistency: Double
+            let scriptPrior: Double
             if script.hangulCount > 0 {
-                consistency = 0.10
-            } else if script.kanaCount > 0 {
-                consistency = min(1.0, 0.78 + 0.22 * script.kanaRatio)
+                scriptPrior = 0.05
+            } else if script.hiraganaCount > 0 {
+                let jpRatio = Double(script.kanaCount + script.hanCount) / Double(max(1, script.totalLetters))
+                scriptPrior = min(1.0, 0.88 + 0.12 * jpRatio)
+            } else if script.katakanaCount > 0 {
+                if script.hanCount > 0 {
+                    scriptPrior = 0.86
+                } else if script.latinCount == 0 {
+                    scriptPrior = 0.78
+                } else {
+                    scriptPrior = 0.62
+                }
             } else if script.hanCount > 0 && script.latinCount == 0 {
-                consistency = 0.70
-            } else if script.latinCount > 0 && script.hanCount == 0 {
-                consistency = 0.15
+                scriptPrior = 0.62
+            } else if script.latinCount > 0 && script.kanaCount == 0 && script.hanCount == 0 {
+                scriptPrior = 0.06
             } else {
-                consistency = 0.40
+                scriptPrior = 0.30
             }
-            let boostedNL: Double
-            if script.hangulCount > 0 {
-                boostedNL = min(jaProb, 0.15)
-            } else if script.kanaCount > 0 {
-                boostedNL = max(jaProb, 0.72)
+
+            let blendedJa = 0.60 * unJa + 0.40 * cJa
+            let nlMatch: Double
+            if script.hangulCount > 0 || (script.latinCount > 0 && script.kanaCount == 0 && script.hanCount == 0) {
+                nlMatch = min(blendedJa, 0.12)
+            } else if script.hiraganaCount > 0 {
+                nlMatch = max(blendedJa, 0.78)
+            } else if script.katakanaCount > 0 && script.latinCount == 0 {
+                nlMatch = max(blendedJa, 0.68)
             } else if script.hanCount >= 2 && script.latinCount == 0 {
-                boostedNL = max(jaProb, 0.65)
+                nlMatch = max(blendedJa, 0.62)
             } else {
-                boostedNL = jaProb
+                nlMatch = blendedJa
             }
-            return (boostedNL, consistency)
+            return (nlMatch, scriptPrior)
 
         case "ko":
-            let consistency: Double
+            let scriptPrior: Double
             if script.kanaCount > 0 {
-                consistency = 0.10
-            } else if script.hangulCount > 0 {
-                consistency = min(1.0, 0.78 + 0.22 * script.hangulRatio)
-            } else if script.latinCount > 0 {
-                consistency = 0.15
-            } else if script.hanCount > 0 {
-                consistency = 0.25
+                scriptPrior = 0.05
+            } else if script.hangulSyllableCount > 0 {
+                if script.hangulSyllableCount >= 2 {
+                    scriptPrior = min(1.0, 0.86 + 0.14 * script.hangulRatio)
+                } else {
+                    scriptPrior = min(0.88, 0.74 + 0.14 * script.hangulRatio)
+                }
+            } else if script.hangulJamoCount > 0 {
+                scriptPrior = 0.38
+            } else if script.latinCount > 0 && script.hangulCount == 0 {
+                scriptPrior = 0.06
+            } else if script.hanCount > 0 && script.hangulCount == 0 {
+                scriptPrior = 0.15
             } else {
-                consistency = 0.35
+                scriptPrior = 0.30
             }
-            let boostedNL: Double
-            if script.kanaCount > 0 {
-                boostedNL = min(koProb, 0.15)
-            } else if script.hangulCount > 0 {
-                boostedNL = max(koProb, 0.72)
+
+            let blendedKo = 0.60 * unKo + 0.40 * cKo
+            let nlMatch: Double
+            if script.kanaCount > 0 || (script.latinCount > 0 && script.hangulCount == 0) {
+                nlMatch = min(blendedKo, 0.12)
+            } else if script.hangulSyllableCount > 0 {
+                nlMatch = max(blendedKo, 0.78)
             } else {
-                boostedNL = koProb
+                nlMatch = blendedKo
             }
-            return (boostedNL, consistency)
+            return (nlMatch, scriptPrior)
 
         case "en":
-            let consistency: Double
+            let scriptPrior: Double
             if script.kanaCount > 0 || script.hanCount > 0 || script.hangulCount > 0 {
-                consistency = max(0.10, script.latinRatio)
+                scriptPrior = max(0.06, script.latinRatio * 0.35)
             } else if script.latinCount > 0 {
-                consistency = 0.95
+                scriptPrior = (script.latinCount >= 4 && script.wordCount >= 2) ? 0.95 : 0.90
             } else {
-                consistency = 0.35
+                scriptPrior = 0.30
             }
-            let boostedNL = (script.latinCount >= 3 && script.hanCount == 0 && script.kanaCount == 0 && script.hangulCount == 0)
-                ? max(enProb, 0.58)
-                : enProb
-            return (boostedNL, consistency)
+
+            let blendedEn = script.latinCount >= 6
+                ? (0.70 * unEn + 0.30 * cEn)
+                : (0.50 * unEn + 0.50 * cEn)
+            let nlMatch: Double
+            if script.kanaCount > 0 || script.hangulCount > 0 || script.hanCount > 0 {
+                nlMatch = min(blendedEn, 0.25)
+            } else if script.latinCount >= 3 && unEn >= 0.45 {
+                nlMatch = max(blendedEn, 0.62)
+            } else {
+                nlMatch = blendedEn
+            }
+            return (nlMatch, scriptPrior)
 
         default:
             return (1.0, 1.0)
@@ -1227,19 +1416,24 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
 
     private static func analyzeScript(_ text: String) -> ScriptProfile {
         var han = 0
-        var kana = 0
-        var hangul = 0
+        var hiragana = 0
+        var katakana = 0
+        var hangulSyllable = 0
+        var hangulJamo = 0
         var latin = 0
         for scalar in text.unicodeScalars {
             let v = scalar.value
-            if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) || (0xFF66...0xFF9F).contains(v) {
-                kana += 1
-            } else if (0xAC00...0xD7AF).contains(v)
-                || (0x1100...0x11FF).contains(v)
+            if (0x3040...0x309F).contains(v) {
+                hiragana += 1
+            } else if (0x30A0...0x30FF).contains(v) || (0xFF66...0xFF9F).contains(v) {
+                katakana += 1
+            } else if (0xAC00...0xD7AF).contains(v) {
+                hangulSyllable += 1
+            } else if (0x1100...0x11FF).contains(v)
                 || (0x3130...0x318F).contains(v)
                 || (0xA960...0xA97F).contains(v)
                 || (0xD7B0...0xD7FF).contains(v) {
-                hangul += 1
+                hangulJamo += 1
             } else if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0xF900...0xFAFF).contains(v) {
                 han += 1
             } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
@@ -1247,15 +1441,28 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             }
         }
         var compact = 0
-        for ch in text where !ch.isWhitespace && !ch.isPunctuation {
-            compact += 1
+        var inWord = false
+        var words = 0
+        for ch in text {
+            if ch.isWhitespace || ch.isPunctuation {
+                inWord = false
+            } else {
+                compact += 1
+                if !inWord {
+                    inWord = true
+                    words += 1
+                }
+            }
         }
         return ScriptProfile(
             hanCount: han,
-            kanaCount: kana,
-            hangulCount: hangul,
+            hiraganaCount: hiragana,
+            katakanaCount: katakana,
+            hangulSyllableCount: hangulSyllable,
+            hangulJamoCount: hangulJamo,
             latinCount: latin,
-            totalLetters: han + kana + hangul + latin,
+            wordCount: words,
+            totalLetters: han + hiragana + katakana + hangulSyllable + hangulJamo + latin,
             compactCharCount: compact
         )
     }

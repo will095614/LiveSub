@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// PiP 浮窗裡顯示的字幕：
-/// - 依實際浮窗寬高與橫／直向形態自適應字級、行數與留白
+/// 停駐區域與 PiP 浮窗共用的字幕視圖：
+/// - 單一固定舒適比例，內容依實際寬度自適應字級、行數與留白（同時相容 PiP 手動捏合縮放）
 /// - 支援「只顯示譯文」（預設，較大字級）與「原文＋譯文」即時切換
 /// - 已定案譯文保持顯示，串流中的暫定譯文附加於後，長句自動縮小以完整顯示不截斷
 struct SubtitleView: View {
@@ -38,7 +38,7 @@ struct SubtitleView: View {
             .padding(.horizontal, metrics.horizontalPadding)
             .padding(.vertical, metrics.verticalPadding)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .background(Color.black.opacity(0.90))
+            .background(Color.black.opacity(0.92))
             .accessibilityElement(children: .combine)
             .accessibilityLabel(accessibilitySummary)
         }
@@ -106,13 +106,11 @@ private struct LayoutMetrics {
     let translationLineSpacing: CGFloat
 
     init(size: CGSize, displayMode: SubtitleDisplayMode) {
-        let width = max(size.width, 160)
-        let height = max(size.height, 80)
-        let aspect = width / height
-        let isLandscapeBar = (aspect >= 2.2) || (width >= 420 && height <= 210)
+        let width = max(size.width, 140)
+        let height = max(size.height, 64)
 
-        self.horizontalPadding = Self.clamp(width * 0.045, min: 12, max: 22)
-        self.verticalPadding = Self.clamp(height * 0.08, min: 10, max: 18)
+        self.horizontalPadding = Self.clamp(width * 0.045, min: 10, max: 20)
+        self.verticalPadding = Self.clamp(height * 0.085, min: 8, max: 16)
 
         switch displayMode {
         case .translationOnly:
@@ -120,36 +118,28 @@ private struct LayoutMetrics {
             self.originalFontSize = 12
             self.originalLineLimit = 1
             self.originalLineSpacing = 2
-            if isLandscapeBar {
-                // 橫向寬扁字幕條：字級較大、行數精簡
-                self.translationFontSize = Self.clamp(height * 0.25, min: 18, max: 28)
-                self.translationLineLimit = height >= 135 ? 3 : 2
-                self.translationLineSpacing = 3
-            } else {
-                // 直向較高卡片：舒適多行換行與充足字級
-                self.translationFontSize = Self.clamp(width * 0.072, min: 17, max: 25)
-                self.translationLineLimit = 5
-                self.translationLineSpacing = 4
-            }
+
+            let widthDriven = Self.clamp(width * 0.066, min: 14, max: 25)
+            let heightCap = Self.clamp(height * 0.22, min: 14, max: 25)
+            self.translationFontSize = min(widthDriven, heightCap)
+            self.translationLineLimit = width >= 300 ? 4 : 3
+            self.translationLineSpacing = width >= 300 ? 4 : 3
 
         case .originalAndTranslation:
-            if isLandscapeBar {
-                self.sectionSpacing = 6
-                self.originalFontSize = Self.clamp(height * 0.135, min: 11, max: 15)
-                self.translationFontSize = Self.clamp(height * 0.205, min: 16, max: 24)
-                self.originalLineLimit = 1
-                self.translationLineLimit = 2
-                self.originalLineSpacing = 2
-                self.translationLineSpacing = 3
-            } else {
-                self.sectionSpacing = 8
-                self.originalFontSize = Self.clamp(width * 0.042, min: 11, max: 14)
-                self.translationFontSize = Self.clamp(width * 0.060, min: 15, max: 22)
-                self.originalLineLimit = 2
-                self.translationLineLimit = 4
-                self.originalLineSpacing = 2
-                self.translationLineSpacing = 4
-            }
+            self.sectionSpacing = Self.clamp(height * 0.045, min: 4, max: 8)
+
+            let origWidthDriven = Self.clamp(width * 0.039, min: 10, max: 14)
+            let origHeightCap = Self.clamp(height * 0.13, min: 10, max: 14)
+            self.originalFontSize = min(origWidthDriven, origHeightCap)
+
+            let transWidthDriven = Self.clamp(width * 0.056, min: 13, max: 21)
+            let transHeightCap = Self.clamp(height * 0.185, min: 13, max: 21)
+            self.translationFontSize = min(transWidthDriven, transHeightCap)
+
+            self.originalLineLimit = width >= 280 ? 2 : 1
+            self.translationLineLimit = width >= 280 ? 3 : 2
+            self.originalLineSpacing = 2
+            self.translationLineSpacing = 3
         }
     }
 
