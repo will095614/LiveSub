@@ -156,13 +156,14 @@ final class SessionController: ObservableObject {
         }
         pipManager.onFailed = { [weak self] message in
             guard let self, self.activeSessionID == sessionID else { return }
-            self.stop(finalStatus: "浮窗啟動失敗：\(message)（請確認沒有其他 PiP 正在用，再重試）")
+            self.stop(finalStatus: "浮窗啟動失敗：\(message)")
         }
         pipManager.start(content: SubtitleView(translator: translator))
     }
 
     func resumePiP() {
         guard isRunning else { return }
+        try? configureAndActivateAudioSession()
         pipManager.resume()
     }
 

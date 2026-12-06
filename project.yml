@@ -20,6 +20,7 @@ targets:
         NSMicrophoneUsageDescription: 螢幕廣播需要此權限（本 App 不使用麥克風聲音，只擷取系統音訊）
         UIBackgroundModes:
           - audio
+          - voip
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.will095614.LiveSub
