@@ -12,4 +12,6 @@ agy2.log
 agy2.err
 agy2.pid
 ghrefresh.log
+*.log
+*.err
 
