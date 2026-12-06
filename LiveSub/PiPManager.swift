@@ -9,16 +9,35 @@ private final class SubtitlePiPViewController: AVPictureInPictureVideoCallViewCo
     var onLayoutBoundsChanged: ((CGSize, UIWindowScene?) -> Void)?
     var onTransitionCompleted: ((CGSize, UIWindowScene?) -> Void)?
 
+    private var lastReportedBoundsSize: CGSize = .zero
+    private var lastReportedInterfaceOrientation: UIInterfaceOrientation?
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        onLayoutBoundsChanged?(view.bounds.size, view.window?.windowScene)
+        let size = view.bounds.size
+        let scene = view.window?.windowScene
+        let interfaceOrientation = scene?.interfaceOrientation
+
+        // 字幕更新會高頻觸發 viewDidLayoutSubviews；尺寸與介面方向未改變時直接略過，避免無謂的主執行緒場景掃描
+        let sizeChanged = abs(size.width - lastReportedBoundsSize.width) > 0.5
+            || abs(size.height - lastReportedBoundsSize.height) > 0.5
+        let orientationChanged = interfaceOrientation != lastReportedInterfaceOrientation
+        guard sizeChanged || orientationChanged else { return }
+
+        lastReportedBoundsSize = size
+        lastReportedInterfaceOrientation = interfaceOrientation
+        onLayoutBoundsChanged?(size, scene)
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
         coordinator.animate(alongsideTransition: nil) { [weak self] _ in
             guard let self else { return }
-            self.onTransitionCompleted?(self.view.bounds.size, self.view.window?.windowScene)
+            let currentSize = self.view.bounds.size
+            let scene = self.view.window?.windowScene
+            self.lastReportedBoundsSize = currentSize
+            self.lastReportedInterfaceOrientation = scene?.interfaceOrientation
+            self.onTransitionCompleted?(currentSize, scene)
         }
     }
 }
@@ -33,7 +52,6 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         case portrait
         case landscape
 
-        /// Item 8（取代 Item 2 單一固定尺寸）：
         /// 直向窄而偏高（360x200，適合多行換行），橫向寬扁字幕條（640x160，較大字級、較少行數）。
         var basePreferredSize: CGSize {
             switch self {
@@ -42,10 +60,6 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             case .landscape:
                 return CGSize(width: 640, height: 160)
             }
-        }
-
-        var aspectRatio: CGFloat {
-            basePreferredSize.width / basePreferredSize.height
         }
     }
 
@@ -158,6 +172,25 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
 
     var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
     var isActive: Bool { pipController?.isPictureInPictureActive ?? false }
+
+    deinit {
+        possibleObservation?.invalidate()
+        startRetryWorkItem?.cancel()
+        startTimeoutWorkItem?.cancel()
+        stopFallbackWorkItem?.cancel()
+        baselineCaptureWorkItem?.cancel()
+        orientationRestartDebounceWorkItem?.cancel()
+        restartStopFallbackWorkItem?.cancel()
+        let center = NotificationCenter.default
+        for observer in orientationObservers {
+            center.removeObserver(observer)
+        }
+        if isGeneratingOrientationNotifications {
+            Self.onMainAsync {
+                UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            }
+        }
+    }
 
     func start<Content: View>(content: Content) {
         teardown()
@@ -791,6 +824,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         let isForegroundActive = sourceView?.window?.windowScene?.activationState == .foregroundActive
         needsRestartWhenForegroundActive = !isForegroundActive
         // 保留整個翻譯與字幕工作階段，不呼叫 teardown() 或 onStopped()/onFailed()
+        AppLog.pip.notice("PiP orientation restart deferred (foregroundActive=\(isForegroundActive))")
         onActiveChanged?(false)
     }
 
@@ -890,9 +924,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     // MARK: - Private
 
     private func ensureAudioSessionActive() throws {
-        let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
-        try audioSession.setActive(true)
+        try AudioSessionManager.activateForPiP()
     }
 
     private func beginStartSequence(
@@ -1305,6 +1337,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             self.cancelStartTimers()
             self.ignoreBoundsResizeUntil = Date().addingTimeInterval(0.75)
             self.scheduleBaselineCapture(after: 0.80)
+            AppLog.pip.info("PiP started (orientation=\(String(describing: self.appliedPiPOrientation), privacy: .public))")
             self.onActiveChanged?(true)
 
             // 若啟動或重啟期間裝置又旋轉至新方向，待啟動完成後依防抖與最小間隔補排一次重啟。
@@ -1334,6 +1367,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
                 return
             }
 
+            AppLog.pip.error("PiP failed to start: \(message, privacy: .public)")
             self.teardown()
             self.onActiveChanged?(false)
             self.onFailed?(message)

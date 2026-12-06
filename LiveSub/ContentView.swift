@@ -1,339 +1,34 @@
 import SwiftUI
-import AVFoundation
 import Translation
 
-struct SourceLanguage: Identifiable, Hashable, Sendable {
-    static let storageKey = "sourceLanguageID"
-    static let legacyAutoIDs: Set<String> = ["auto-zh-en-ja"]
+// MARK: - Subviews Observing Translator Independently
 
-    static let auto = SourceLanguage(
-        id: "auto-en-ja-ko",
-        translationID: "auto",
-        languageCode: "auto",
-        name: "自動（英日韓）",
-        isAutoDetect: true
-    )
-
-    let id: String              // 語音辨識 locale 或 "auto-en-ja-ko"
-    let translationID: String   // Translation framework 語言代碼（中文需明確區分 zh-Hans / zh-Hant）
-    let languageCode: String    // Translator 路由代碼（"en" / "ja" / "ko" / "zh" / "auto"）
-    let name: String
-    let isAutoDetect: Bool
-
-    var translationLanguage: Locale.Language { Locale.Language(identifier: translationID) }
-
-    static func isLegacyAutoID(_ value: String) -> Bool {
-        legacyAutoIDs.contains(value)
-            || value == "auto"
-            || (value.hasPrefix("auto-") && value != auto.id)
-    }
-
-    static func migrateLegacySelectionIfNeeded(defaults: UserDefaults = .standard) {
-        guard let stored = defaults.string(forKey: storageKey) else { return }
-        if isLegacyAutoID(stored) {
-            defaults.set(auto.id, forKey: storageKey)
-        }
-    }
-}
-
-@MainActor
-final class SessionController: ObservableObject {
-    @Published var isRunning = false
-    @Published var isStarting = false
-    @Published var broadcastConnected = false
-    @Published var isPiPActive = false
-    @Published var statusText = "尚未開始"
-    @Published var speechErrorText = ""
-
-    let translator = Translator()
-    private let receiver = AudioReceiver()
-    private let pipManager = PiPManager()
-    private var speech: SpeechEngine?
-    private var activeSessionID = UUID()
-    private var audioObservers: [NSObjectProtocol] = []
-
-    func start(
-        source: SourceLanguage,
-        targetID: String,
-        targetName: String,
-        displayMode: SubtitleDisplayMode,
-        geminiEnabled: Bool,
-        geminiModel: String
-    ) async {
-        guard !isRunning, !isStarting else { return }
-        isStarting = true
-        defer { isStarting = false }
-
-        let sessionID = UUID()
-        activeSessionID = sessionID
-        speechErrorText = ""
-
-        let targetLanguage = Locale.Language(identifier: targetID)
-        let isSameLanguage = !source.isAutoDetect && (source.translationLanguage == targetLanguage)
-
-        translator.displayMode = displayMode
-        translator.beginSession(
-            sourceName: source.name,
-            targetID: targetID,
-            targetName: targetName,
-            isAutoDetect: source.isAutoDetect,
-            isSameLanguage: isSameLanguage,
-            geminiEnabled: geminiEnabled,
-            geminiModel: geminiModel
-        )
-
-        if source.isAutoDetect {
-            var unsupportedPairs: [String] = []
-            if targetID != "en",
-               let reason = await Translator.unsupportedReason(
-                   source: Locale.Language(identifier: "en"),
-                   target: targetLanguage
-               ) {
-                unsupportedPairs.append(reason)
-            }
-            guard activeSessionID == sessionID else { return }
-            if targetID != "ja",
-               let reason = await Translator.unsupportedReason(
-                   source: Locale.Language(identifier: "ja"),
-                   target: targetLanguage
-               ) {
-                unsupportedPairs.append(reason)
-            }
-            guard activeSessionID == sessionID else { return }
-            if targetID != "ko",
-               let reason = await Translator.unsupportedReason(
-                   source: Locale.Language(identifier: "ko"),
-                   target: targetLanguage
-               ) {
-                unsupportedPairs.append(reason)
-            }
-            guard activeSessionID == sessionID else { return }
-            if !unsupportedPairs.isEmpty && translator.statusMessage.isEmpty {
-                translator.statusMessage = unsupportedPairs.joined(separator: "；")
-            }
-        } else if isSameLanguage {
-            translator.statusMessage = "來源與目標語言相同，將直接顯示即時原文"
-        } else if source.languageCode == "zh" && (targetID == "zh-Hant" || targetID == "zh-Hans") {
-            // 單一中文選項轉繁體／簡體直接由裝置端 ChineseScriptConverter 處理，無需 Apple Translation 語言對檢查
-        } else if let unsupported = await Translator.unsupportedReason(
-            source: source.translationLanguage,
-            target: targetLanguage
-        ) {
-            guard activeSessionID == sessionID else { return }
-            if translator.statusMessage.isEmpty {
-                translator.statusMessage = unsupported
-            }
-        }
-
-        // 1. 語音辨識權限
-        let authorized = await SpeechEngine.requestAuthorization()
-        guard activeSessionID == sessionID else { return }
-        guard authorized else {
-            statusText = "需要語音辨識權限（設定 → LiveSub → 語音辨識）"
-            return
-        }
-
-        // 2. Audio Session：背景存活且不打斷 YouTube 播放
-        do {
-            try configureAndActivateAudioSession()
-        } catch {
-            statusText = "Audio Session 設定失敗：\(error.localizedDescription)"
-            return
-        }
-
-        // 3. 語音辨識引擎
-        let recognitionMode: SpeechRecognitionMode = source.isAutoDetect
-            ? .autoEnJaKo
-            : .single(localeID: source.id, languageCode: source.languageCode)
-        guard let speech = SpeechEngine(mode: recognitionMode) else {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            statusText = "此語言不支援語音辨識：\(source.name)"
-            return
-        }
-
-        speech.onPartial = { [weak self] transcript in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                self.translator.updatePartial(transcript)
-            }
-        }
-        speech.onSentence = { [weak self] transcript in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                self.translator.enqueueSentence(transcript)
-            }
-        }
-        speech.onError = { [weak self] message in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                self.speechErrorText = message ?? ""
-            }
-        }
-
-        // 4. 音訊接收（先開監聽，廣播開始後 Extension 才連得上）
-        receiver.onPCM = { [weak speech] data in speech?.appendPCM16(data) }
-        receiver.onConnected = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                self.broadcastConnected = true
-                self.statusText = "廣播已連接，辨識中…"
-            }
-        }
-        receiver.onDisconnected = { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                self.broadcastConnected = false
-                self.statusText = "廣播已中斷，等待重新連接…"
-            }
-        }
-        receiver.onError = { [weak self] message in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                self.stop(finalStatus: message)
-            }
-        }
-        do {
-            try receiver.start()
-        } catch {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            statusText = "音訊監聽啟動失敗：\(error.localizedDescription)"
-            return
-        }
-
-        // 5. 啟動辨識、音訊事件監聽與 PiP 浮窗
-        self.speech = speech
-        addAudioObservers()
-        speech.start()
-
-        isRunning = true
-        isPiPActive = false
-        if source.isAutoDetect {
-            statusText = speech.supportsOnDevice
-                ? "已開始（自動英日韓）：點下方廣播按鈕開始分享，再切到 YouTube"
-                : "已開始（自動英日韓，部分語言用伺服器辨識）：點下方廣播按鈕，再切到 YouTube"
-        } else {
-            statusText = speech.supportsOnDevice
-                ? "已開始：點下方廣播按鈕開始分享，再切到 YouTube"
-                : "已開始（此語言用伺服器辨識）：點下方廣播按鈕，再切到 YouTube"
-        }
-
-        pipManager.onActiveChanged = { [weak self] active in
-            guard let self, self.activeSessionID == sessionID else { return }
-            self.isPiPActive = active
-        }
-        pipManager.onStopped = { [weak self] in
-            guard let self, self.activeSessionID == sessionID else { return }
-            self.stop()
-        }
-        pipManager.onFailed = { [weak self] message in
-            guard let self, self.activeSessionID == sessionID else { return }
-            self.stop(finalStatus: "浮窗啟動失敗：\(message)")
-        }
-        pipManager.start(content: SubtitleView(translator: translator))
-    }
-
-    func resumePiP() {
-        guard isRunning else { return }
-        try? configureAndActivateAudioSession()
-        pipManager.resume()
-    }
-
-    func stop(finalStatus: String? = nil) {
-        guard isRunning else { return }
-        isRunning = false
-        broadcastConnected = false
-        speechErrorText = ""
-
-        let stopSessionID = UUID()
-        activeSessionID = stopSessionID
-        removeAudioObservers()
-
-        let remainingSpeech = speech?.stop()
-        speech = nil
-        receiver.stop()
-
-        statusText = finalStatus ?? "正在翻完最後字幕…"
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.translator.flushRemaining(finalSpeech: remainingSpeech)
-            guard self.activeSessionID == stopSessionID else { return }
-            self.pipManager.stop()
-            self.isPiPActive = false
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            self.statusText = finalStatus ?? "已停止（廣播請點狀態列紅色指示停止）"
-        }
-    }
-
-    // MARK: - Audio Session & Notifications
-
-    private func configureAndActivateAudioSession() throws {
-        let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
-        try audioSession.setActive(true)
-    }
-
-    private func addAudioObservers() {
-        removeAudioObservers()
-        let center = NotificationCenter.default
-
-        let interruptionObserver = center.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] notification in
-            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            Task { @MainActor [weak self] in
-                guard let self, self.isRunning,
-                      let typeRaw,
-                      let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
-                if type == .ended {
-                    try? self.configureAndActivateAudioSession()
-                    self.speech?.handleAudioRouteOrInterruptionChange()
-                }
-            }
-        }
-
-        let routeChangeObserver = center.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] notification in
-            let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-            Task { @MainActor [weak self] in
-                guard let self, self.isRunning,
-                      let reasonRaw,
-                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else { return }
-                switch reason {
-                case .newDeviceAvailable, .oldDeviceUnavailable, .override, .wakeFromSleep:
-                    try? self.configureAndActivateAudioSession()
-                    self.speech?.handleAudioRouteOrInterruptionChange()
-                default:
-                    break
-                }
-            }
-        }
-
-        audioObservers = [interruptionObserver, routeChangeObserver]
-    }
-
-    private func removeAudioObservers() {
-        let center = NotificationCenter.default
-        for observer in audioObservers {
-            center.removeObserver(observer)
-        }
-        audioObservers.removeAll()
-    }
-}
-
-/// 獨立觀察 Translator，避免巢狀 ObservableObject 變更未觸發主畫面重繪，同時不影響整個 Form 效能。
-private struct TranslatorStatusView: View {
+/// 獨立觀察 Translator 狀態訊息，避免高頻字幕更新重繪整個設定 Form。
+private struct TranslatorStatusBanner: View {
     @ObservedObject var translator: Translator
 
     var body: some View {
         if !translator.statusMessage.isEmpty {
-            Text(translator.statusMessage)
-                .foregroundStyle(.orange)
+            let isInfo = translator.statusSeverity == .info
+            let tint: Color = isInfo ? .blue : .orange
+            let icon = isInfo ? "info.circle.fill" : "exclamationmark.triangle.fill"
+
+            InlineStatusCallout(icon: icon, message: translator.statusMessage, tint: tint)
         }
+    }
+}
+
+/// 獨立觀察 Translator 引擎狀態標籤（執行中顯示目前實際運作的翻譯引擎）。
+private struct EngineStatusBadge: View {
+    @ObservedObject var translator: Translator
+
+    var body: some View {
+        let isGemini = translator.isUsingGeminiActive
+        StatusPill(
+            icon: isGemini ? "sparkles" : "iphone",
+            text: isGemini ? "Gemini 批次" : "裝置端翻譯",
+            tint: isGemini ? .indigo : .teal
+        )
     }
 }
 
@@ -341,22 +36,123 @@ private struct CurrentSubtitleSection: View {
     @ObservedObject var translator: Translator
 
     var body: some View {
-        Section("目前字幕") {
-            if translator.isAutoDetectMode && !translator.detectedLanguageDisplayName.isEmpty {
-                Text("偵測語言：\(translator.detectedLanguageDisplayName)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                if translator.isAutoDetectMode && !translator.detectedLanguageDisplayName.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "waveform")
+                            .font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
+                        Text("偵測語言：\(translator.detectedLanguageDisplayName)")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(.blue)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.blue.opacity(0.12), in: Capsule())
+                }
+
+                if !translator.latestOriginal.isEmpty {
+                    Text(translator.latestOriginal)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if translator.latestTranslated.isEmpty {
+                    Text("等待字幕…")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Text(translator.latestTranslated)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            if !translator.latestOriginal.isEmpty {
-                Text(translator.latestOriginal)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Text(translator.latestTranslated.isEmpty ? "等待字幕…" : translator.latestTranslated)
-                .font(.headline)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(subtitleAccessibilityLabel)
+        } header: {
+            Text("目前字幕")
         }
     }
+
+    private var subtitleAccessibilityLabel: String {
+        if translator.latestTranslated.isEmpty {
+            return "目前字幕：等待字幕"
+        }
+        if !translator.latestOriginal.isEmpty {
+            return "目前字幕：\(translator.latestTranslated)，原文：\(translator.latestOriginal)"
+        }
+        return "目前字幕：\(translator.latestTranslated)"
+    }
 }
+
+// MARK: - Reusable Semantic UI Components
+
+private struct StatusPill: View {
+    let icon: String
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.caption2.weight(.semibold))
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(tint.opacity(0.14), in: Capsule())
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct InlineStatusCallout: View {
+    let icon: String
+    let message: String
+    let tint: Color
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct StepBadge: View {
+    let number: Int
+    let tint: Color
+
+    var body: some View {
+        Text("\(number)")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(.white)
+            .frame(width: 22, height: 22)
+            .background(tint, in: Circle())
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Main ContentView
 
 struct ContentView: View {
     private enum Field: Hashable {
@@ -426,139 +222,55 @@ struct ContentView: View {
         )
     }
 
+    private var settingsLocked: Bool {
+        session.isRunning || session.isStarting || session.isStopping
+    }
+
+    private var statusBadgeColor: Color {
+        if session.hasFatalError { return .red }
+        if session.isInterrupted { return .orange }
+        if session.isStarting || session.isStopping { return .blue }
+        if session.isRunning {
+            return session.broadcastConnected ? .green : .orange
+        }
+        return .secondary
+    }
+
+    private var statusHeadline: String {
+        if session.hasFatalError { return "發生錯誤" }
+        if session.isStopping { return "正在結束…" }
+        if session.isStarting { return "啟動中…" }
+        if session.isInterrupted { return "音訊暫時中斷" }
+        if session.isRunning {
+            return session.broadcastConnected ? "即時翻譯中" : "等待螢幕廣播"
+        }
+        return "準備就緒"
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("語言") {
-                    Picker("來源語言（直播說的話）", selection: $sourceID) {
-                        ForEach(Self.sources) { lang in
-                            Text(lang.name).tag(lang.id)
-                        }
-                    }
-                    Picker("翻譯成", selection: $targetID) {
-                        ForEach(Self.targets, id: \.id) { target in
-                            Text(target.name).tag(target.id)
-                        }
-                    }
-                    if selectedSource.isAutoDetect {
-                        Text("英、日、韓語音將自動辨識並翻譯，無需手動切換。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(session.isRunning || session.isStarting)
-
-                Section("浮窗顯示") {
-                    Picker("顯示模式", selection: $subtitleDisplayModeRaw) {
-                        ForEach(SubtitleDisplayMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode.rawValue)
-                        }
-                    }
-                    Text("可於字幕播放中即時切換；浮窗也會依直向／橫向自動調整比例。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                Section("翻譯引擎（選用）") {
-                    Toggle("Gemini 批次翻譯（品質優先）", isOn: $geminiEnabled)
-                    if geminiEnabled {
-                        SecureField("Gemini API key", text: $apiKeyText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .focused($focusedField, equals: .apiKey)
-                            .submitLabel(.done)
-                            .onSubmit {
-                                if !apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    saveAPIKey()
-                                }
-                            }
-                        Picker("模型", selection: $geminiModelSelection) {
-                            ForEach(GeminiModelOption.allCases) { option in
-                                Text(option.displayName).tag(option.rawValue)
-                            }
-                        }
-                        if selectedGeminiModelOption == .custom {
-                            TextField("自訂模型名稱（例：gemini-2.5-flash）", text: $geminiCustomModel)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .focused($focusedField, equals: .geminiModel)
-                        }
-                        // 兩個按鈕各自獨立成 Form 列，避免同一 HStack 列在 SwiftUI Form 中點擊時同時觸發儲存與清除。
-                        Button("儲存 key") {
-                            saveAPIKey()
-                        }
-                        Button("清除 key", role: .destructive) {
-                            clearAPIKey()
-                        }
-                        if !keySaveError.isEmpty {
-                            Text(keySaveError)
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                        }
-                        Text(keyStatusText)
-                            .font(.footnote)
-                            .foregroundStyle(keySaved ? Color.green : Color.secondary)
-                        Text("免費額度約每天 500 次請求（以 Google project 計，實際以 AI Studio 顯示為準）。App 滿 4 句或約 8 秒打包送一次，等待期間會先顯示裝置端暫定譯文；額度用完自動退回裝置端翻譯，不中斷字幕。免費層送出的文字 Google 可能用來改善產品。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("目前用 Apple 裝置端即時串流翻譯：離線、無限量。開啟 Gemini 模式品質較好，等待批次期間仍會先顯示裝置端暫定譯文。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(session.isRunning || session.isStarting)
-
-                Section("操作") {
-                    if session.isRunning {
-                        HStack {
-                            Text("2. 開始螢幕廣播")
-                            Spacer()
-                            BroadcastPickerView().frame(width: 60, height: 60)
-                        }
-                        if !session.isPiPActive {
-                            Button("重新顯示字幕浮窗") {
-                                session.resumePiP()
-                            }
-                        }
-                        Text("3. 切到 YouTube 開直播，字幕浮窗會浮在上面")
-                            .font(.footnote)
-                        Button("停止", role: .destructive) { session.stop() }
-                    } else {
-                        Button(session.isStarting ? "啟動中…" : "1. 開始翻譯") {
-                            let targetName = Self.targets.first { $0.id == targetID }?.name ?? "繁體中文"
-                            Task {
-                                await session.start(
-                                    source: selectedSource,
-                                    targetID: targetID,
-                                    targetName: targetName,
-                                    displayMode: selectedDisplayMode,
-                                    geminiEnabled: geminiEnabled,
-                                    geminiModel: effectiveGeminiModel
-                                )
-                            }
-                        }
-                        .disabled(session.isStarting)
-                    }
-                }
-
-                Section("狀態") {
-                    Text(session.statusText)
-                    if session.isRunning {
-                        Text(session.broadcastConnected ? "廣播：已連接" : "廣播：等待開始分享…")
-                    }
-                    if !session.speechErrorText.isEmpty {
-                        Text(session.speechErrorText)
-                            .foregroundStyle(.orange)
-                    }
-                    TranslatorStatusView(translator: session.translator)
-                }
+                sessionControlSection
 
                 if session.isRunning {
                     CurrentSubtitleSection(translator: session.translator)
                 }
+
+                languageSection
+                displayModeSection
+                translationEngineSection
             }
+            .formStyle(.grouped)
             .navigationTitle("LiveSub 即時字幕")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        focusedField = nil
+                    }
+                }
+            }
             .onAppear {
                 SourceLanguage.migrateLegacySelectionIfNeeded()
                 if SourceLanguage.isLegacyAutoID(sourceID) {
@@ -613,6 +325,318 @@ struct ContentView: View {
             }
         }
     }
+
+    // MARK: - Sections
+
+    private var sessionControlSection: some View {
+        Section {
+            // 狀態摘要卡片
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(statusBadgeColor)
+                        .frame(width: 9, height: 9)
+                        .accessibilityHidden(true)
+                    Text(statusHeadline)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    if session.isStarting || session.isStopping {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+
+                Text(session.statusText)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if session.isRunning {
+                    liveStatusPills
+                }
+
+                if !session.speechErrorText.isEmpty {
+                    InlineStatusCallout(
+                        icon: "exclamationmark.triangle.fill",
+                        message: session.speechErrorText,
+                        tint: .orange
+                    )
+                }
+
+                TranslatorStatusBanner(translator: session.translator)
+            }
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .contain)
+
+            // 操作控制列
+            if session.isRunning {
+                HStack(alignment: .center, spacing: 12) {
+                    StepBadge(number: 2, tint: .blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("開始螢幕廣播")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text(session.broadcastConnected ? "系統音訊已連接" : "點右側按鈕分享系統音訊")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    ZStack {
+                        Circle()
+                            .fill(Color.blue.opacity(0.12))
+                            .frame(width: 52, height: 52)
+                            .allowsHitTesting(false)
+                        BroadcastPickerView()
+                            .frame(width: 56, height: 56)
+                    }
+                }
+                .padding(.vertical, 2)
+
+                if !session.isPiPActive {
+                    Button {
+                        session.resumePiP()
+                    } label: {
+                        Label("重新顯示字幕浮窗", systemImage: "pip.enter")
+                            .font(.body.weight(.medium))
+                    }
+                    .accessibilityHint("重新開啟子母畫面字幕浮窗")
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    StepBadge(number: 3, tint: .secondary)
+                    Text("切到 YouTube 開直播，字幕浮窗會浮在上面")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 2)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("步驟 3：切到 YouTube 開直播，字幕浮窗會浮在上面")
+
+                Button(role: .destructive) {
+                    session.stop()
+                } label: {
+                    Label("停止", systemImage: "stop.circle.fill")
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .accessibilityLabel("停止即時字幕翻譯")
+                .accessibilityHint("結束辨識並關閉字幕浮窗")
+            } else {
+                Button {
+                    focusedField = nil
+                    let targetName = Self.targets.first { $0.id == targetID }?.name ?? "繁體中文"
+                    Task {
+                        await session.start(
+                            source: selectedSource,
+                            targetID: targetID,
+                            targetName: targetName,
+                            displayMode: selectedDisplayMode,
+                            geminiEnabled: geminiEnabled,
+                            geminiModel: effectiveGeminiModel
+                        )
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if session.isStarting {
+                            ProgressView()
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "play.fill")
+                                .accessibilityHidden(true)
+                        }
+                        Text(session.isStarting ? "啟動中…" : "1. 開始翻譯")
+                            .font(.headline)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                .disabled(session.isStarting || session.isStopping)
+                .accessibilityLabel(session.isStarting ? "啟動翻譯中" : "步驟 1：開始翻譯")
+                .accessibilityHint("啟動語音辨識、音訊接收與子母畫面字幕浮窗")
+            }
+        } header: {
+            Text("即時字幕")
+        }
+    }
+
+    @ViewBuilder
+    private var liveStatusPills: some View {
+        let broadcastPill = StatusPill(
+            icon: session.broadcastConnected ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash",
+            text: session.broadcastConnected ? "廣播已連接" : "等待廣播",
+            tint: session.broadcastConnected ? .green : .orange
+        )
+        let pipPill = StatusPill(
+            icon: session.isPiPActive ? "pip.fill" : "pip",
+            text: session.isPiPActive ? "浮窗顯示中" : "浮窗待恢復",
+            tint: session.isPiPActive ? .blue : .secondary
+        )
+        let enginePill = EngineStatusBadge(translator: session.translator)
+
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                broadcastPill
+                pipPill
+                enginePill
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    broadcastPill
+                    pipPill
+                }
+                enginePill
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                broadcastPill
+                pipPill
+                enginePill
+            }
+        }
+    }
+
+    private var languageSection: some View {
+        Section {
+            Picker(selection: $sourceID) {
+                ForEach(Self.sources) { lang in
+                    Text(lang.name).tag(lang.id)
+                }
+            } label: {
+                Label("來源語言", systemImage: "waveform")
+            }
+            .accessibilityLabel("來源語言，直播說的話")
+
+            Picker(selection: $targetID) {
+                ForEach(Self.targets, id: \.id) { target in
+                    Text(target.name).tag(target.id)
+                }
+            } label: {
+                Label("翻譯成", systemImage: "character.book.closed")
+            }
+            .accessibilityLabel("翻譯目標語言")
+        } header: {
+            Text("語言")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if selectedSource.isAutoDetect {
+                    Text("英、日、韓語音將自動辨識並翻譯，無需手動切換。")
+                } else {
+                    Text("選擇直播說的語言與想要顯示的字幕語言。")
+                }
+                if settingsLocked {
+                    Text("翻譯進行中暫時鎖定語言設定；停止後可變更。")
+                }
+            }
+        }
+        .disabled(settingsLocked)
+    }
+
+    private var displayModeSection: some View {
+        Section {
+            Picker(selection: $subtitleDisplayModeRaw) {
+                ForEach(SubtitleDisplayMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode.rawValue)
+                }
+            } label: {
+                Label("顯示模式", systemImage: "pip")
+            }
+            .accessibilityLabel("字幕浮窗顯示模式")
+        } header: {
+            Text("浮窗顯示")
+        } footer: {
+            Text("可於字幕播放中即時切換；浮窗也會依直向／橫向自動調整比例。")
+        }
+    }
+
+    private var translationEngineSection: some View {
+        Section {
+            Toggle(isOn: $geminiEnabled) {
+                Label("Gemini 批次翻譯（品質優先）", systemImage: "sparkles")
+            }
+            .accessibilityHint("開啟後使用 Gemini 批次翻譯提升口語品質，等待期間先顯示裝置端暫定譯文")
+
+            if geminiEnabled {
+                HStack(spacing: 8) {
+                    Image(systemName: keySaved ? "checkmark.shield.fill" : "key.fill")
+                        .foregroundStyle(keySaved ? Color.green : Color.secondary)
+                        .accessibilityHidden(true)
+                    Text(keyStatusText)
+                        .font(.footnote)
+                        .foregroundStyle(keySaved ? Color.green : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+
+                SecureField("Gemini API key", text: $apiKeyText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($focusedField, equals: .apiKey)
+                    .submitLabel(.done)
+                    .accessibilityLabel("Gemini API key 輸入欄")
+                    .onSubmit {
+                        if !apiKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            saveAPIKey()
+                        }
+                    }
+
+                Picker(selection: $geminiModelSelection) {
+                    ForEach(GeminiModelOption.allCases) { option in
+                        Text(option.displayName).tag(option.rawValue)
+                    }
+                } label: {
+                    Label("模型", systemImage: "cpu")
+                }
+                .accessibilityLabel("Gemini 模型選擇")
+
+                if selectedGeminiModelOption == .custom {
+                    TextField("自訂模型名稱（例：gemini-2.5-flash）", text: $geminiCustomModel)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($focusedField, equals: .geminiModel)
+                        .submitLabel(.done)
+                        .accessibilityLabel("自訂 Gemini 模型名稱")
+                }
+
+                if !keySaveError.isEmpty {
+                    InlineStatusCallout(
+                        icon: "exclamationmark.circle.fill",
+                        message: keySaveError,
+                        tint: .red
+                    )
+                }
+
+                // 兩個按鈕各自獨立成 Form 列，避免同一 HStack 列在 SwiftUI Form 中點擊時同時觸發儲存與清除。
+                Button {
+                    saveAPIKey()
+                } label: {
+                    Label("儲存 key", systemImage: "checkmark.circle")
+                }
+                .accessibilityHint("將 API key 安全儲存至裝置 Keychain")
+
+                Button(role: .destructive) {
+                    clearAPIKey()
+                } label: {
+                    Label("清除 key", systemImage: "trash")
+                }
+                .accessibilityHint("從裝置 Keychain 移除已儲存的 API key")
+            }
+        } header: {
+            Text("翻譯引擎（選用）")
+        } footer: {
+            if geminiEnabled {
+                Text("免費額度約每天 500 次請求（以 Google project 計，實際以 AI Studio 顯示為準）。App 滿 4 句或約 8 秒打包送一次，等待期間會先顯示裝置端暫定譯文；額度用完自動退回裝置端翻譯，不中斷字幕。免費層送出的文字 Google 可能用來改善產品。")
+            } else {
+                Text("目前用 Apple 裝置端即時串流翻譯：離線、無限量。開啟 Gemini 模式品質較好，等待批次期間仍會先顯示裝置端暫定譯文。")
+            }
+        }
+        .disabled(settingsLocked)
+    }
+
+    // MARK: - Keychain & Settings Helpers
 
     private var keyStatusText: String {
         if keyJustSaved && keySaved {

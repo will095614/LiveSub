@@ -7,13 +7,6 @@ enum KeychainError: LocalizedError, Equatable, Sendable {
     case verificationFailed
     case osStatus(operation: String, status: OSStatus)
 
-    var status: OSStatus? {
-        if case .osStatus(_, let status) = self {
-            return status
-        }
-        return nil
-    }
-
     var errorDescription: String? {
         switch self {
         case .emptyValue:
@@ -29,7 +22,7 @@ enum KeychainError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Gemini API 金鑰存 Keychain，不寫進程式碼、不進 repo。
+/// Gemini API 金鑰存 Keychain，不寫進程式碼、不進 repo、不寫入日誌。
 enum KeychainStore {
     private static let service = "com.will095614.LiveSub"
     private static let account = "gemini-api-key"
@@ -102,13 +95,6 @@ enum KeychainStore {
         return .success(key)
     }
 
-    static func load() -> String? {
-        if case .success(let key) = loadResult() {
-            return key
-        }
-        return nil
-    }
-
     @discardableResult
     static func delete() -> Result<Void, KeychainError> {
         let status = SecItemDelete(baseQuery as CFDictionary)
@@ -119,7 +105,7 @@ enum KeychainStore {
     }
 }
 
-enum GeminiError: LocalizedError {
+enum GeminiError: LocalizedError, Sendable {
     case quotaExceeded(retryAfter: TimeInterval?)
     case invalidAPIKey(String?)
     case invalidModel(String?)
@@ -142,7 +128,7 @@ enum GeminiError: LocalizedError {
     }
 }
 
-enum GeminiModelOption: String, CaseIterable, Identifiable {
+enum GeminiModelOption: String, CaseIterable, Identifiable, Sendable {
     case flashLite35 = "gemini-3.5-flash-lite"
     case flashLite31 = "gemini-3.1-flash-lite"
     case custom = "custom"
@@ -174,8 +160,10 @@ enum GeminiModelOption: String, CaseIterable, Identifiable {
 }
 
 /// Gemini 批次翻譯：多句打包一次請求（省免費額度），帶前文當上下文，品質優先。
-struct GeminiTranslator {
+struct GeminiTranslator: Sendable {
     static let defaultModel = GeminiModelOption.flashLite35.rawValue
+
+    private static let numberedSeparators: Set<Character> = [".", "．", "、", ")", "）", ":", "："]
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -184,6 +172,41 @@ struct GeminiTranslator {
         config.waitsForConnectivity = false
         return URLSession(configuration: config)
     }()
+
+    private struct GenerateContentRequest: Encodable {
+        struct Content: Encodable {
+            struct Part: Encodable {
+                let text: String
+            }
+            let parts: [Part]
+        }
+        struct GenerationConfig: Encodable {
+            let temperature: Double
+        }
+        let contents: [Content]
+        let generationConfig: GenerationConfig
+    }
+
+    private struct GenerateContentResponse: Decodable {
+        struct Candidate: Decodable {
+            struct Content: Decodable {
+                struct Part: Decodable {
+                    let text: String?
+                    let thought: Bool?
+                }
+                let parts: [Part]?
+            }
+            let content: Content?
+        }
+        let candidates: [Candidate]?
+    }
+
+    private struct APIErrorResponse: Decodable {
+        struct ErrorDetail: Decodable {
+            let message: String?
+        }
+        let error: ErrorDetail?
+    }
 
     var model: String = GeminiTranslator.defaultModel
 
@@ -206,8 +229,10 @@ struct GeminiTranslator {
 
         var prompt = "你是即時字幕翻譯。把下面編號的\(sourceName)句子逐句翻成\(targetName)，口語自然、保留語氣。只輸出譯文，每句一行，格式「編號. 譯文」，不要任何說明。\n"
         if !context.isEmpty {
-            let cleanContext = context.map { $0.replacingOccurrences(of: "\n", with: " ") }
-            prompt += "前文（僅供理解上下文，不要翻譯）：\n" + cleanContext.joined(separator: "\n") + "\n"
+            prompt += "前文（僅供理解上下文，不要翻譯）：\n"
+            for line in context {
+                prompt += line.replacingOccurrences(of: "\n", with: " ") + "\n"
+            }
         }
         prompt += "待翻譯：\n"
         for (i, s) in sentences.enumerated() {
@@ -221,15 +246,15 @@ struct GeminiTranslator {
             throw GeminiError.invalidModel("無法解析模型名稱：\(cleanModel)")
         }
 
-        let body: [String: Any] = [
-            "contents": [["parts": [["text": prompt]]]],
-            "generationConfig": ["temperature": 0.2],
-        ]
+        let payload = GenerateContentRequest(
+            contents: [.init(parts: [.init(text: prompt)])],
+            generationConfig: .init(temperature: 0.2)
+        )
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONEncoder().encode(payload)
         request.timeoutInterval = 15
 
         let (data, response) = try await Self.session.data(for: request)
@@ -237,10 +262,12 @@ struct GeminiTranslator {
 
         if http.statusCode == 429 {
             let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
+            AppLog.translation.notice("Gemini batch rate-limited (HTTP 429, model=\(cleanModel, privacy: .public))")
             throw GeminiError.quotaExceeded(retryAfter: retryAfter)
         }
         if http.statusCode != 200 {
             let detail = Self.extractErrorMessage(from: data)
+            AppLog.translation.notice("Gemini batch HTTP \(http.statusCode) (model=\(cleanModel, privacy: .public))")
             switch http.statusCode {
             case 401, 403:
                 throw GeminiError.invalidAPIKey(detail)
@@ -253,26 +280,31 @@ struct GeminiTranslator {
             }
         }
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let candidates = json["candidates"] as? [[String: Any]],
-              let content = candidates.first?["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]] else {
+        let decoded: GenerateContentResponse
+        do {
+            decoded = try JSONDecoder().decode(GenerateContentResponse.self, from: data)
+        } catch {
+            throw GeminiError.badResponse
+        }
+
+        guard let parts = decoded.candidates?.first?.content?.parts else {
             throw GeminiError.badResponse
         }
 
         // 過濾思考模型可能附帶的 thought part，只保留正式輸出文字
         let text = parts
-            .filter { ($0["thought"] as? Bool) != true }
-            .compactMap { $0["text"] as? String }
+            .filter { $0.thought != true }
+            .compactMap(\.text)
             .joined()
         return Self.parseNumbered(text, expected: sentences.count)
     }
 
     private static func extractErrorMessage(from data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let error = json["error"] as? [String: Any],
-              let message = error["message"] as? String,
-              !message.isEmpty else { return nil }
+        guard let decoded = try? JSONDecoder().decode(APIErrorResponse.self, from: data),
+              let message = decoded.error?.message,
+              !message.isEmpty else {
+            return nil
+        }
         return message
     }
 
@@ -280,7 +312,6 @@ struct GeminiTranslator {
     static func parseNumbered(_ text: String, expected: Int) -> [String] {
         guard expected > 0 else { return [] }
         var result = [String](repeating: "", count: expected)
-        let separators: Set<Character> = [".", "．", "、", ")", "）", ":", "："]
         var nonEmptyLines: [String] = []
 
         for rawLine in text.split(whereSeparator: \.isNewline) {
@@ -303,7 +334,7 @@ struct GeminiTranslator {
             while idx < trimmed.endIndex && (trimmed[idx] == "]" || trimmed[idx] == "*" || trimmed[idx] == "_") {
                 idx = trimmed.index(after: idx)
             }
-            guard idx < trimmed.endIndex, separators.contains(trimmed[idx]) else {
+            guard idx < trimmed.endIndex, Self.numberedSeparators.contains(trimmed[idx]) else {
                 continue
             }
             idx = trimmed.index(after: idx)

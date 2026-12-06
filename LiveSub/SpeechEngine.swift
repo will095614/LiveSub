@@ -1,7 +1,8 @@
-import Foundation
-import Speech
+import Accelerate
 import AVFoundation
+import Foundation
 import NaturalLanguage
+import Speech
 
 /// 語音辨識結果事件：攜帶文字、標準語言代碼與實際辨識器 locale。
 struct SpeechTranscript: Equatable, Sendable {
@@ -14,7 +15,7 @@ struct SpeechTranscript: Equatable, Sendable {
     let isAutoDetected: Bool
 }
 
-enum SpeechRecognitionMode: Equatable {
+enum SpeechRecognitionMode: Equatable, Sendable {
     case single(localeID: String, languageCode: String)
     case autoEnJaKo
 }
@@ -38,13 +39,19 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         var task: SFSpeechRecognitionTask?
         var taskGeneration: UInt64 = 0
         var currentText = ""
+        var trimmedText = ""
         var weightedConfidence: Float?
-        var confidenceCoverage: Float = 0
+        var normalizedUnits: Double = 0
+        var nlMatch: Double = 1.0
+        var scriptConsistency: Double = 1.0
+        var isTinyFragment = false
+        var endsWithTerminalPunctuation = false
         var isFinalizedForUtterance = false
         var lastUpdateTime = Date.distantPast
         var utteranceStartTime: Date?
         var consecutiveErrors = 0
         var isEnabledInStrategy = true
+        var needsStartOnAudio = false
         var restartWorkItem: DispatchWorkItem?
 
         init(languageCode: String, localeID: String, recognizer: SFSpeechRecognizer) {
@@ -55,8 +62,13 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
 
         func clearUtteranceState() {
             currentText = ""
+            trimmedText = ""
             weightedConfidence = nil
-            confidenceCoverage = 0
+            normalizedUnits = 0
+            nlMatch = 1.0
+            scriptConsistency = 1.0
+            isTinyFragment = false
+            endsWithTerminalPunctuation = false
             isFinalizedForUtterance = false
             lastUpdateTime = .distantPast
             utteranceStartTime = nil
@@ -66,6 +78,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             taskGeneration &+= 1
             restartWorkItem?.cancel()
             restartWorkItem = nil
+            needsStartOnAudio = false
             request?.endAudio()
             request = nil
             task?.cancel()
@@ -83,6 +96,24 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         let totalScore: Double
     }
 
+    private struct ScriptProfile {
+        let hanCount: Int
+        let kanaCount: Int
+        let hangulCount: Int
+        let latinCount: Int
+        let totalLetters: Int
+        let compactCharCount: Int
+
+        var kanaRatio: Double { totalLetters > 0 ? Double(kanaCount) / Double(totalLetters) : 0 }
+        var hangulRatio: Double { totalLetters > 0 ? Double(hangulCount) / Double(totalLetters) : 0 }
+        var latinRatio: Double { totalLetters > 0 ? Double(latinCount) / Double(totalLetters) : 0 }
+    }
+
+    private static let maxRingBytes = 128_000 // ~4 秒 16kHz Int16 mono
+    private static let recentAudioThreshold: TimeInterval = 3.0
+    private static let pcmScaleFactor: Float = 1.0 / 32768.0
+    private static let autoLanguageConstraints: [NLLanguage] = [.english, .japanese, .korean]
+
     private let mode: SpeechRecognitionMode
     private let slots: [RecognizerSlot]
     private let queue = DispatchQueue(label: "com.will095614.LiveSub.SpeechEngine", qos: .userInitiated)
@@ -93,8 +124,12 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         interleaved: false
     )!
 
-    // 以下狀態僅在 queue 上存取
+    // 僅在 queue 上存取
+    private let nlRecognizer = NLLanguageRecognizer()
     private var running = false
+    private var isInterrupted = false
+    private var broadcastActive = false
+    private var lastAudioReceivedTime = Date.distantPast
     private var utteranceStartTime: Date?
     private var lastPublishedPartial: SpeechTranscript?
     private var activeLanguageCode: String?
@@ -103,33 +138,27 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
     private var activeChallengerCode: String?
     private var nextChallengerCursor = 0
     private var speechActivitySince: Date?
-    private var pcmRingChunks: [Data] = []
-    private var pcmRingBytes = 0
-    private static let maxRingBytes = 128_000 // ~4 秒 16kHz Int16 mono
 
+    // O(1) 均攤環形緩衝區（降級模式重放用）
+    private var pcmRingChunks: [Data] = []
+    private var pcmRingHead = 0
+    private var pcmRingBytes = 0
+
+    // 按需啟動的靜音分段計時器：僅在有進行中字幕時運作，靜音／待機期間零喚醒
     private var silenceTimer: DispatchSourceTimer?
     private var finalGraceWorkItem: DispatchWorkItem?
 
-    var onPartial: ((SpeechTranscript) -> Void)?
-    var onSentence: ((SpeechTranscript) -> Void)?
-    var onError: ((String?) -> Void)?
+    private var onPartial: ((SpeechTranscript) -> Void)?
+    private var onSentence: ((SpeechTranscript) -> Void)?
+    private var onError: ((String?) -> Void)?
 
     var supportsOnDevice: Bool {
         !slots.isEmpty && slots.allSatisfy { $0.recognizer.supportsOnDeviceRecognition }
     }
 
-    var anySupportsOnDevice: Bool {
-        slots.contains { $0.recognizer.supportsOnDeviceRecognition }
-    }
-
     var isAutoDetectMode: Bool {
         if case .autoEnJaKo = mode { return true }
         return false
-    }
-
-    convenience init?(locale: Locale) {
-        let langCode = Self.canonicalLanguageCode(for: locale.identifier)
-        self.init(mode: .single(localeID: locale.identifier, languageCode: langCode))
     }
 
     init?(mode: SpeechRecognitionMode) {
@@ -185,18 +214,28 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         }
     }
 
-    func start() {
+    func start(
+        onPartial: @escaping (SpeechTranscript) -> Void,
+        onSentence: @escaping (SpeechTranscript) -> Void,
+        onError: @escaping (String?) -> Void
+    ) {
         queue.async { [weak self] in
             guard let self, !self.running else { return }
             self.running = true
+            self.isInterrupted = false
+            self.broadcastActive = false
+            self.lastAudioReceivedTime = .distantPast
             self.utteranceStartTime = nil
             self.lastPublishedPartial = nil
             self.autoStrategy = .parallelAll
             self.challengerErrorStreak = 0
             self.activeChallengerCode = nil
             self.speechActivitySince = nil
-            self.pcmRingChunks.removeAll()
-            self.pcmRingBytes = 0
+            self.clearRingBufferOnQueue()
+
+            self.onPartial = onPartial
+            self.onSentence = onSentence
+            self.onError = onError
 
             if case .single(_, let code) = self.mode {
                 self.activeLanguageCode = code
@@ -210,7 +249,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 slot.clearUtteranceState()
             }
 
-            self.startSilenceTimerOnQueue()
+            AppLog.speech.info("SpeechEngine started (auto=\(self.isAutoDetectMode), slots=\(self.slots.count))")
             self.restartAllActiveSlotsOnQueue()
         }
     }
@@ -221,9 +260,10 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         queue.sync {
             guard running else { return nil }
             running = false
+            isInterrupted = false
+            broadcastActive = false
 
-            silenceTimer?.cancel()
-            silenceTimer = nil
+            stopSilenceTimerOnQueue()
             finalGraceWorkItem?.cancel()
             finalGraceWorkItem = nil
 
@@ -232,22 +272,96 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             utteranceStartTime = nil
             lastPublishedPartial = nil
             speechActivitySince = nil
-            pcmRingChunks.removeAll()
-            pcmRingBytes = 0
+            clearRingBufferOnQueue()
 
             for slot in slots {
                 slot.cancelTask()
                 slot.clearUtteranceState()
             }
 
+            onPartial = nil
+            onSentence = nil
+            onError = nil
+
+            AppLog.speech.info("SpeechEngine stopped")
             return remaining
         }
     }
 
-    /// 音訊路徑變更或系統中斷結束時呼叫：結算目前累積文字並重新建立辨識任務。
-    func handleAudioRouteOrInterruptionChange() {
+    /// 廣播 socket 連線建立或斷線時通知：連線時預熱待機中的辨識任務以縮短首句延遲。
+    func setBroadcastConnected(_ connected: Bool) {
         queue.async { [weak self] in
             guard let self, self.running else { return }
+            self.broadcastActive = connected
+            if connected && !self.isInterrupted {
+                self.wakeIdleSlotsOnQueue()
+            }
+        }
+    }
+
+    /// 系統音訊中斷開始（例如來電、Siri）：先結算目前累積文字並暫停辨識，避免中斷期間無謂重試。
+    func pauseForInterruption() {
+        queue.async { [weak self] in
+            guard let self, self.running, !self.isInterrupted else { return }
+            self.isInterrupted = true
+            self.stopSilenceTimerOnQueue()
+            self.finalGraceWorkItem?.cancel()
+            self.finalGraceWorkItem = nil
+
+            if let winner = self.selectWinningTranscriptOnQueue(isFinal: true) {
+                if self.isAutoDetectMode {
+                    self.activeLanguageCode = winner.languageCode
+                }
+                self.onSentence?(winner)
+            }
+            self.utteranceStartTime = nil
+            self.lastPublishedPartial = nil
+            self.speechActivitySince = nil
+            for slot in self.slots {
+                slot.cancelTask()
+                slot.clearUtteranceState()
+                if slot.isEnabledInStrategy {
+                    slot.needsStartOnAudio = true
+                }
+            }
+            AppLog.speech.info("SpeechEngine paused for audio interruption")
+        }
+    }
+
+    /// 系統音訊中斷結束：恢復辨識器狀態（若廣播仍連線則立刻啟動，否則待下筆音訊到達即啟動）。
+    func resumeAfterInterruption() {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            guard self.isInterrupted else {
+                self.ensureHealthyAfterRouteChangeOnQueue()
+                return
+            }
+            self.isInterrupted = false
+            AppLog.speech.info("SpeechEngine resuming after audio interruption")
+            if self.broadcastActive {
+                self.restartAllActiveSlotsOnQueue()
+            } else {
+                for slot in self.slots where slot.isEnabledInStrategy {
+                    slot.needsStartOnAudio = true
+                }
+            }
+        }
+    }
+
+    /// 音訊路徑變更（如插拔耳機／藍牙切換）：不拆掉健康中的辨識任務，只補救已中斷的 slot。
+    func ensureHealthyAfterRouteChange() {
+        queue.async { [weak self] in
+            guard let self, self.running, !self.isInterrupted else { return }
+            self.ensureHealthyAfterRouteChangeOnQueue()
+        }
+    }
+
+    /// 系統 Media Services 重設時呼叫：結算並完整重建所有辨識任務。
+    func resetAfterMediaServicesReset() {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            self.isInterrupted = false
+            AppLog.speech.notice("Rebuilding speech tasks after media services reset")
             self.finishUtteranceOnQueue()
         }
     }
@@ -257,46 +371,51 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         guard frameCount > 0 else { return }
 
         queue.async { [weak self] in
-            guard let self, self.running else { return }
+            guard let self, self.running, !self.isInterrupted else { return }
+            self.lastAudioReceivedTime = Date()
 
             if self.isAutoDetectMode {
                 self.appendToRingBufferOnQueue(data)
             }
 
-            let activeSlots = self.slots.filter { $0.isEnabledInStrategy && $0.request != nil }
-            guard !activeSlots.isEmpty else { return }
+            // 若有啟用中的 slot 因靜音逾時進入待機，在第一筆音訊抵達時立即喚醒，不漏首段語音
+            self.wakeIdleSlotsOnQueue()
 
-            // 先把 PCM16 轉成一次 Float32，同時估算能量（降級模式偵測語音活躍用）
-            var floats = [Float](repeating: 0, count: frameCount)
-            var sumSquares: Float = 0
-            data.withUnsafeBytes { raw in
-                for i in 0..<frameCount {
-                    let sample = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
-                    let value = Float(sample) / 32768.0
-                    floats[i] = value
-                    sumSquares += value * value
-                }
-            }
+            var firstBuffer: AVAudioPCMBuffer?
+            var firstFloatPtr: UnsafeMutablePointer<Float>?
 
-            if self.isAutoDetectMode && self.autoStrategy == .primaryWithChallengers {
-                let rms = sqrt(sumSquares / Float(frameCount))
-                self.handleSpeechEnergyInDegradedModeOnQueue(rms: rms)
-            }
+            for slot in self.slots where slot.isEnabledInStrategy {
+                guard let request = slot.request else { continue }
 
-            for slot in activeSlots {
-                guard let request = slot.request,
-                      let buffer = AVAudioPCMBuffer(
-                          pcmFormat: self.pcmFormat,
-                          frameCapacity: AVAudioFrameCount(frameCount)
-                      ),
-                      let dst = buffer.floatChannelData?[0] else { continue }
-                buffer.frameLength = AVAudioFrameCount(frameCount)
-                floats.withUnsafeBufferPointer { src in
-                    if let base = src.baseAddress {
-                        memcpy(dst, base, frameCount * MemoryLayout<Float>.size)
+                if let baseBuffer = firstBuffer, let srcFloatPtr = firstFloatPtr {
+                    // 第二、三個並行 slot：直接從第一個轉換完成的 Float32 緩衝區 memcpy，省去重複型別轉換與陣列配置
+                    guard let buffer = AVAudioPCMBuffer(
+                        pcmFormat: self.pcmFormat,
+                        frameCapacity: AVAudioFrameCount(frameCount)
+                    ),
+                          let dst = buffer.floatChannelData?[0] else { continue }
+                    buffer.frameLength = AVAudioFrameCount(frameCount)
+                    withExtendedLifetime(baseBuffer) {
+                        memcpy(dst, srcFloatPtr, frameCount * MemoryLayout<Float>.size)
                     }
+                    request.append(buffer)
+                } else {
+                    guard let buffer = self.makePCMBuffer(from: data, frameCount: frameCount),
+                          let dst = buffer.floatChannelData?[0] else { return }
+                    firstBuffer = buffer
+                    firstFloatPtr = dst
+                    request.append(buffer)
                 }
-                request.append(buffer)
+            }
+
+            // 僅在降級模式才計算 RMS 語音能量，避免正常模式下對每個樣本做額外運算
+            if let firstBuffer, let floatPtr = firstFloatPtr,
+               self.isAutoDetectMode && self.autoStrategy == .primaryWithChallengers {
+                var rms: Float = 0
+                withExtendedLifetime(firstBuffer) {
+                    vDSP_rmsqv(floatPtr, 1, &rms, vDSP_Length(frameCount))
+                }
+                self.handleSpeechEnergyInDegradedModeOnQueue(rms: rms)
             }
         }
     }
@@ -313,52 +432,90 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 if self.slots.contains(where: { $0.recognizer.isAvailable }) {
                     self.onError?(nil)
                 }
-                if slot.isEnabledInStrategy && slot.task == nil {
-                    self.startTaskOnQueue(for: slot)
+                if slot.isEnabledInStrategy && slot.task == nil && !self.isInterrupted {
+                    if self.broadcastActive || self.hasRecentAudioOnQueue() {
+                        self.startTaskOnQueue(for: slot)
+                    } else {
+                        slot.needsStartOnAudio = true
+                    }
                 }
             } else {
                 let anyAvailable = self.slots.contains { $0.isEnabledInStrategy && $0.recognizer.isAvailable }
                 if !anyAvailable {
+                    AppLog.speech.notice("All speech recognizers temporarily unavailable")
                     self.onError?("語音辨識服務暫時無法使用，等待恢復…")
                 }
             }
         }
     }
 
-    // MARK: - Ring Buffer & Graceful Degradation (queue)
+    // MARK: - SIMD Audio Conversion & Ring Buffer (queue)
+
+    private func makePCMBuffer(from data: Data, frameCount: Int) -> AVAudioPCMBuffer? {
+        guard frameCount > 0,
+              let buffer = AVAudioPCMBuffer(
+                pcmFormat: pcmFormat,
+                frameCapacity: AVAudioFrameCount(frameCount)
+              ),
+              let dst = buffer.floatChannelData?[0] else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            if Int(bitPattern: base) % MemoryLayout<Int16>.alignment == 0 {
+                let int16Ptr = base.assumingMemoryBound(to: Int16.self)
+                var scale = Self.pcmScaleFactor
+                vDSP_vflt16(int16Ptr, 1, dst, 1, vDSP_Length(frameCount))
+                vDSP_vsmul(dst, 1, &scale, dst, 1, vDSP_Length(frameCount))
+            } else {
+                for i in 0..<frameCount {
+                    let sample = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                    dst[i] = Float(sample) * Self.pcmScaleFactor
+                }
+            }
+        }
+        return buffer
+    }
 
     private func appendToRingBufferOnQueue(_ data: Data) {
         pcmRingChunks.append(data)
         pcmRingBytes += data.count
-        while pcmRingBytes > Self.maxRingBytes, !pcmRingChunks.isEmpty {
-            let removed = pcmRingChunks.removeFirst()
-            pcmRingBytes -= removed.count
+        while pcmRingBytes > Self.maxRingBytes, pcmRingHead < pcmRingChunks.count {
+            pcmRingBytes -= pcmRingChunks[pcmRingHead].count
+            pcmRingHead += 1
+        }
+        if pcmRingHead >= 64 && pcmRingHead * 2 >= pcmRingChunks.count {
+            pcmRingChunks.removeFirst(pcmRingHead)
+            pcmRingHead = 0
         }
     }
 
+    private func clearRingBufferOnQueue() {
+        pcmRingChunks.removeAll(keepingCapacity: false)
+        pcmRingHead = 0
+        pcmRingBytes = 0
+    }
+
     private func replayRingBufferOnQueue(to slot: RecognizerSlot, maxSeconds: Double = 2.5) {
-        guard let request = slot.request, !pcmRingChunks.isEmpty else { return }
+        guard let request = slot.request, pcmRingHead < pcmRingChunks.count else { return }
         let maxBytes = Int(maxSeconds * 16000.0 * 2.0)
-        var selected: [Data] = []
+        var startIndex = pcmRingChunks.count
         var total = 0
-        for chunk in pcmRingChunks.reversed() {
-            selected.append(chunk)
-            total += chunk.count
+        var i = pcmRingChunks.count - 1
+        while i >= pcmRingHead {
+            total += pcmRingChunks[i].count
+            startIndex = i
             if total >= maxBytes { break }
+            i -= 1
         }
-        for chunk in selected.reversed() {
+        for idx in startIndex..<pcmRingChunks.count {
+            let chunk = pcmRingChunks[idx]
             let frameCount = chunk.count / 2
-            guard frameCount > 0,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(frameCount)),
-                  let dst = buffer.floatChannelData?[0] else { continue }
-            buffer.frameLength = AVAudioFrameCount(frameCount)
-            chunk.withUnsafeBytes { raw in
-                for i in 0..<frameCount {
-                    let sample = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
-                    dst[i] = Float(sample) / 32768.0
-                }
+            if let buffer = makePCMBuffer(from: chunk, frameCount: frameCount) {
+                request.append(buffer)
             }
-            request.append(buffer)
         }
     }
 
@@ -370,6 +527,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         }
         let primaryCode = activeLanguageCode ?? healthySlot.languageCode
         activeChallengerCode = nil
+        AppLog.speech.notice("Degrading auto-detect speech to primaryWithChallengers (primary=\(primaryCode, privacy: .public))")
         for slot in slots {
             let keep = (slot.languageCode == primaryCode)
             slot.isEnabledInStrategy = keep
@@ -394,16 +552,14 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         guard let primaryCode = activeLanguageCode ?? slots.first?.languageCode,
               let primarySlot = slots.first(where: { $0.languageCode == primaryCode }) else { return }
 
-        let primarySilent = primarySlot.currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let primarySilent = primarySlot.trimmedText.isEmpty
             && (speechActivitySince.map { now.timeIntervalSince($0) >= 1.2 } ?? false)
         let primaryWeak: Bool = {
-            let trimmed = primarySlot.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return false }
+            guard !primarySlot.trimmedText.isEmpty else { return false }
             if let conf = primarySlot.weightedConfidence, conf < 0.52 {
                 return true
             }
-            let nl = Self.languageValidationScore(text: trimmed, expectedLanguage: primarySlot.languageCode)
-            return nl.nlMatch < 0.45
+            return primarySlot.nlMatch < 0.45
         }()
 
         if (primarySilent || primaryWeak) && activeChallengerCode == nil {
@@ -424,10 +580,10 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         replayRingBufferOnQueue(to: challenger)
     }
 
-    // MARK: - Timers & Segmentation (queue)
+    // MARK: - Demand-Driven Silence Timer & Segmentation (queue)
 
-    private func startSilenceTimerOnQueue() {
-        silenceTimer?.cancel()
+    private func ensureSilenceTimerRunningOnQueue() {
+        guard running, silenceTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
         timer.setEventHandler { [weak self] in
@@ -437,35 +593,54 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         silenceTimer = timer
     }
 
+    private func stopSilenceTimerOnQueue() {
+        silenceTimer?.cancel()
+        silenceTimer = nil
+    }
+
     private func checkSegmentationTimeoutOnQueue() {
-        guard running else { return }
-        let nonEmptySlots = slots.filter { !$0.currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !nonEmptySlots.isEmpty else { return }
+        guard running else {
+            stopSilenceTimerOnQueue()
+            return
+        }
+
+        var mostRecentUpdate = Date.distantPast
+        var hasAnyText = false
+        for slot in slots where !slot.trimmedText.isEmpty {
+            hasAnyText = true
+            if slot.lastUpdateTime > mostRecentUpdate {
+                mostRecentUpdate = slot.lastUpdateTime
+            }
+        }
+        guard hasAnyText else {
+            stopSilenceTimerOnQueue()
+            return
+        }
 
         guard let leading = selectWinningCandidateOnQueue(isFinal: false) else { return }
         let trimmed = leading.trimmedText
         guard !trimmed.isEmpty else { return }
 
         let now = Date()
-        let mostRecentUpdate = nonEmptySlots.map(\.lastUpdateTime).max() ?? leading.slot.lastUpdateTime
         let silence = now.timeIntervalSince(mostRecentUpdate)
         let startRef = utteranceStartTime ?? leading.slot.utteranceStartTime ?? now
         let duration = now.timeIntervalSince(startRef)
 
-        let tinyFragment = Self.isTinyFragment(trimmed, languageCode: leading.slot.languageCode)
+        let tinyFragment = leading.slot.isTinyFragment
+        let charCount = trimmed.count
 
-        // Item 5：避免把 1~2 字猶豫碎片直接切成獨立句子；正常句子於靜音停頓後結算。
+        // 避免把 1~2 字猶豫碎片直接切成獨立句子；正常句子於靜音停頓後結算。
         let normalPause = tinyFragment ? (silence >= 2.0) : (silence >= 1.35)
-        let sentenceEndPause = trimmed.count >= 12
-            && Self.endsWithTerminalPunctuation(trimmed)
+        let sentenceEndPause = charCount >= 12
+            && leading.slot.endsWithTerminalPunctuation
             && silence >= 0.75
 
-        // Item 7：連續講話無停頓時，約每 6~8 秒或約每 40 字強制分段輸出。
-        let softContinuousFlush = (duration >= 6.0 || trimmed.count >= 40)
-            && trimmed.count >= 6
+        // 連續講話無停頓時，約每 6~8 秒或約每 40 字強制分段輸出。
+        let softContinuousFlush = (duration >= 6.0 || charCount >= 40)
+            && charCount >= 6
             && silence >= 0.25
-        let hardContinuousFlush = (duration >= 7.5 && trimmed.count >= 6)
-            || trimmed.count >= 52
+        let hardContinuousFlush = (duration >= 7.5 && charCount >= 6)
+            || charCount >= 52
 
         if normalPause || sentenceEndPause || softContinuousFlush || hardContinuousFlush {
             finishUtteranceOnQueue()
@@ -474,8 +649,31 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
 
     // MARK: - Task Lifecycle (queue)
 
+    private func hasRecentAudioOnQueue() -> Bool {
+        Date().timeIntervalSince(lastAudioReceivedTime) < Self.recentAudioThreshold
+    }
+
+    private func wakeIdleSlotsOnQueue() {
+        for slot in slots where slot.isEnabledInStrategy && slot.needsStartOnAudio && slot.task == nil {
+            slot.needsStartOnAudio = false
+            startTaskOnQueue(for: slot)
+        }
+    }
+
+    private func ensureHealthyAfterRouteChangeOnQueue() {
+        for slot in slots where slot.isEnabledInStrategy && slot.task == nil && slot.restartWorkItem == nil {
+            if broadcastActive || hasRecentAudioOnQueue() {
+                slot.needsStartOnAudio = false
+                startTaskOnQueue(for: slot)
+            } else {
+                slot.needsStartOnAudio = true
+            }
+        }
+    }
+
     private func restartAllActiveSlotsOnQueue() {
-        guard running else { return }
+        guard running, !isInterrupted else { return }
+        stopSilenceTimerOnQueue()
         finalGraceWorkItem?.cancel()
         finalGraceWorkItem = nil
         utteranceStartTime = nil
@@ -504,7 +702,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
     }
 
     private func startTaskOnQueue(for slot: RecognizerSlot) {
-        guard running, slot.isEnabledInStrategy else { return }
+        guard running, !isInterrupted, slot.isEnabledInStrategy else { return }
         slot.cancelTask()
         slot.clearUtteranceState()
 
@@ -562,13 +760,20 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 slot.utteranceStartTime = now
             }
 
-            let (weightedConf, coverage) = Self.extractConfidenceStats(from: transcription)
-            let changed = (text != slot.currentText) || (weightedConf != slot.weightedConfidence)
-            slot.currentText = text
+            let weightedConf = Self.extractWeightedConfidence(from: transcription)
+            let textChanged = (text != slot.currentText)
+            let confChanged = (weightedConf != slot.weightedConfidence)
+
+            if textChanged {
+                slot.currentText = text
+                updateCachedLinguisticMetricsOnQueue(for: slot, rawText: text)
+            }
             slot.weightedConfidence = weightedConf
-            slot.confidenceCoverage = coverage
-            if changed {
+            if textChanged || confChanged {
                 slot.lastUpdateTime = now
+            }
+            if !slot.trimmedText.isEmpty {
+                ensureSilenceTimerRunningOnQueue()
             }
             if isAutoDetectMode && autoStrategy == .primaryWithChallengers {
                 speechActivitySince = nil
@@ -582,9 +787,15 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 return
             }
 
-            let activeSlots = slots.filter { $0.isEnabledInStrategy && $0.task != nil }
-            let allFinalized = !activeSlots.isEmpty && activeSlots.allSatisfy { $0.isFinalizedForUtterance }
-            if allFinalized {
+            var activeCount = 0
+            var allFinalized = true
+            for s in slots where s.isEnabledInStrategy && s.task != nil {
+                activeCount += 1
+                if !s.isFinalizedForUtterance {
+                    allFinalized = false
+                }
+            }
+            if activeCount > 0 && allFinalized {
                 finishUtteranceOnQueue()
             } else if finalGraceWorkItem == nil {
                 // 等待其他辨識器短暫收斂（0.25s），讓整句只做一次統一仲裁、避免重複吐句。
@@ -604,6 +815,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
     }
 
     private func finishUtteranceOnQueue() {
+        stopSilenceTimerOnQueue()
         finalGraceWorkItem?.cancel()
         finalGraceWorkItem = nil
 
@@ -619,9 +831,10 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
 
     private func handleRecognitionErrorOnQueue(_ error: Error, for slot: RecognizerSlot) {
         if !isAutoDetectMode {
-            // 單一語言模式：與既有邏輯一致，中斷前先沖出已辨識的句子
-            let flushed = slot.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 單一語言模式：中斷前先沖出已辨識的句子
+            let flushed = slot.trimmedText
             slot.clearUtteranceState()
+            stopSilenceTimerOnQueue()
             utteranceStartTime = nil
             lastPublishedPartial = nil
             if !flushed.isEmpty {
@@ -637,12 +850,18 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
 
             if Self.isBenignTimeoutOrSilenceError(error) {
                 slot.consecutiveErrors = 0
-                scheduleSlotRestartOnQueue(slot, after: 0.3)
+                if hasRecentAudioOnQueue() {
+                    scheduleSlotRestartOnQueue(slot, after: 0.15)
+                } else {
+                    // 無音訊時不空轉重啟，等下一筆 PCM 抵達時立刻啟動
+                    slot.needsStartOnAudio = true
+                }
                 return
             }
 
             slot.consecutiveErrors += 1
             let delay = min(0.5 * pow(2.0, Double(slot.consecutiveErrors - 1)), 5.0)
+            AppLog.speech.notice("Speech recognition error (\(slot.localeID, privacy: .public), streak=\(slot.consecutiveErrors)): \(error.localizedDescription, privacy: .public)")
             if slot.consecutiveErrors >= 2 {
                 onError?("語音辨識發生錯誤，重試中：\(error.localizedDescription)")
             }
@@ -656,17 +875,21 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         if Self.isBenignTimeoutOrSilenceError(error) {
             slot.consecutiveErrors = 0
             if slot.isEnabledInStrategy {
-                scheduleSlotRestartOnQueue(slot, after: 0.3)
+                if hasRecentAudioOnQueue() {
+                    scheduleSlotRestartOnQueue(slot, after: 0.15)
+                } else {
+                    slot.needsStartOnAudio = true
+                }
             }
             return
         }
 
         slot.consecutiveErrors += 1
+        AppLog.speech.notice("Auto speech slot error (\(slot.localeID, privacy: .public), streak=\(slot.consecutiveErrors)): \(error.localizedDescription, privacy: .public)")
 
         // 若三路並行反覆觸發並發錯誤、而其他辨識器運作正常，自動降級為「主辨識器 + 按需挑戰者」
         if autoStrategy == .parallelAll {
-            let healthyOthers = slots.filter { $0 !== slot && $0.consecutiveErrors == 0 && $0.task != nil }
-            if let healthy = healthyOthers.first {
+            if let healthy = slots.first(where: { $0 !== slot && $0.consecutiveErrors == 0 && $0.task != nil }) {
                 challengerErrorStreak += 1
                 if challengerErrorStreak >= 4 {
                     degradeToPrimaryWithChallengersOnQueue(healthySlot: healthy)
@@ -679,8 +902,8 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             return
         }
 
-        let allFailing = slots.filter(\.isEnabledInStrategy).allSatisfy { $0.consecutiveErrors >= 2 }
-        if allFailing {
+        let enabledSlots = slots.filter(\.isEnabledInStrategy)
+        if !enabledSlots.isEmpty && enabledSlots.allSatisfy({ $0.consecutiveErrors >= 2 }) {
             onError?("語音辨識發生錯誤，重試中：\(error.localizedDescription)")
         }
 
@@ -691,7 +914,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
     }
 
     private func scheduleSlotRestartOnQueue(_ slot: RecognizerSlot, after delay: TimeInterval) {
-        guard running, slot.isEnabledInStrategy else { return }
+        guard running, !isInterrupted, slot.isEnabledInStrategy else { return }
         slot.restartWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self, weak slot] in
             guard let self, let slot else { return }
@@ -715,47 +938,52 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
 
     private func selectWinningCandidateOnQueue(isFinal: Bool) -> CandidateScore? {
         if !isAutoDetectMode {
-            guard let slot = slots.first else { return nil }
-            let trimmed = slot.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
+            guard let slot = slots.first, !slot.trimmedText.isEmpty else { return nil }
             return CandidateScore(
                 slot: slot,
-                trimmedText: trimmed,
+                trimmedText: slot.trimmedText,
                 acousticConfidence: slot.weightedConfidence,
                 nlMatch: 1.0,
                 scriptConsistency: 1.0,
-                normalizedUnits: Self.normalizedContentUnits(trimmed),
+                normalizedUnits: slot.normalizedUnits,
                 totalScore: 1.0
             )
         }
 
-        let activeNonEmpty = slots.compactMap { slot -> (RecognizerSlot, String)? in
-            let trimmed = slot.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : (slot, trimmed)
+        var freshestTime = Date.distantPast
+        var maxUnits = 1.0
+        var nonEmptyCount = 0
+
+        for slot in slots where !slot.trimmedText.isEmpty {
+            nonEmptyCount += 1
+            if slot.lastUpdateTime > freshestTime {
+                freshestTime = slot.lastUpdateTime
+            }
+            if slot.normalizedUnits > maxUnits {
+                maxUnits = slot.normalizedUnits
+            }
         }
-        guard !activeNonEmpty.isEmpty else { return nil }
+        guard nonEmptyCount > 0 else { return nil }
 
-        let now = Date()
-        let freshestTime = activeNonEmpty.map { $0.0.lastUpdateTime }.max() ?? now
-        let maxUnits = max(1.0, activeNonEmpty.map { Self.normalizedContentUnits($0.1) }.max() ?? 1.0)
+        var scored: [CandidateScore] = []
+        scored.reserveCapacity(nonEmptyCount)
 
-        let scored: [CandidateScore] = activeNonEmpty.map { slot, trimmed in
-            let units = Self.normalizedContentUnits(trimmed)
+        for slot in slots where !slot.trimmedText.isEmpty {
+            let units = slot.normalizedUnits
             let relativeRichness = min(1.0, units / maxUnits)
-            let validation = Self.languageValidationScore(text: trimmed, expectedLanguage: slot.languageCode)
             let confidence = slot.weightedConfidence
 
             var score: Double
             if let conf = confidence {
                 // 辨識信心為主（0.65），NaturalLanguage 語種驗證為輔（0.25），內容完整度（0.10）
-                score = 0.65 * Double(conf) + 0.25 * validation.nlMatch + 0.10 * relativeRichness
+                score = 0.65 * Double(conf) + 0.25 * slot.nlMatch + 0.10 * relativeRichness
             } else {
                 // Partial 早期常無 segment confidence（皆為 0），改以 NL 驗證 + 文字系統一致性 + 完整度評估
-                score = 0.65 * validation.nlMatch + 0.25 * validation.scriptConsistency + 0.10 * relativeRichness
+                score = 0.65 * slot.nlMatch + 0.25 * slot.scriptConsistency + 0.10 * relativeRichness
             }
 
             // 明顯與目標語種腳本衝突（例如韓文或日文辨識器吐出整段純英文，或跨語系文字混入）時扣分
-            if validation.scriptConsistency < 0.35 {
+            if slot.scriptConsistency < 0.35 {
                 score -= 0.18
             }
 
@@ -764,15 +992,15 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 score -= 0.15
             }
 
-            return CandidateScore(
+            scored.append(CandidateScore(
                 slot: slot,
-                trimmedText: trimmed,
+                trimmedText: slot.trimmedText,
                 acousticConfidence: confidence,
-                nlMatch: validation.nlMatch,
-                scriptConsistency: validation.scriptConsistency,
+                nlMatch: slot.nlMatch,
+                scriptConsistency: slot.scriptConsistency,
                 normalizedUnits: units,
                 totalScore: score
-            )
+            ))
         }
 
         guard let bestOverall = scored.max(by: { $0.totalScore < $1.totalScore }) else { return nil }
@@ -853,37 +1081,58 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         return inc
     }
 
-    // MARK: - Scoring & Linguistic Helpers
+    // MARK: - Cached Linguistic & Script Metrics (queue)
 
-    private static func extractConfidenceStats(from transcription: SFTranscription) -> (weighted: Float?, coverage: Float) {
-        let segments = transcription.segments
-        guard !segments.isEmpty else { return (nil, 0) }
-
-        var weightedSum: Float = 0
-        var totalWeight: Float = 0
-        var confidentCount = 0
-
-        for seg in segments where seg.confidence > 0 {
-            let weight = Float(max(1, seg.substring.count))
-            weightedSum += seg.confidence * weight
-            totalWeight += weight
-            confidentCount += 1
+    private func updateCachedLinguisticMetricsOnQueue(for slot: RecognizerSlot, rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        slot.trimmedText = trimmed
+        guard !trimmed.isEmpty else {
+            slot.normalizedUnits = 0
+            slot.nlMatch = 1.0
+            slot.scriptConsistency = 1.0
+            slot.isTinyFragment = false
+            slot.endsWithTerminalPunctuation = false
+            return
         }
 
-        let coverage = Float(confidentCount) / Float(segments.count)
-        guard totalWeight > 0 else { return (nil, 0) }
-        return (weightedSum / totalWeight, coverage)
+        let script = Self.analyzeScript(trimmed)
+        let endsTerminal = Self.endsWithTerminalPunctuation(trimmed)
+        slot.endsWithTerminalPunctuation = endsTerminal
+        slot.isTinyFragment = Self.isTinyFragment(
+            compactCount: script.compactCharCount,
+            endsWithTerminal: endsTerminal,
+            languageCode: slot.languageCode
+        )
+
+        let cjk = Double(script.hanCount + script.kanaCount)
+        let hangul = Double(script.hangulCount)
+        let latin = Double(script.latinCount)
+        let other = Double(max(0, script.compactCharCount - script.totalLetters))
+        slot.normalizedUnits = cjk * 3.2 + hangul * 2.6 + latin + other
+
+        if isAutoDetectMode {
+            let validation = languageValidationScoreOnQueue(
+                text: trimmed,
+                script: script,
+                expectedLanguage: slot.languageCode
+            )
+            slot.nlMatch = validation.nlMatch
+            slot.scriptConsistency = validation.scriptConsistency
+        } else {
+            slot.nlMatch = 1.0
+            slot.scriptConsistency = 1.0
+        }
     }
 
-    private static func languageValidationScore(
+    private func languageValidationScoreOnQueue(
         text: String,
+        script: ScriptProfile,
         expectedLanguage: String
     ) -> (nlMatch: Double, scriptConsistency: Double) {
-        let script = analyzeScript(text)
-        let recognizer = NLLanguageRecognizer()
-        recognizer.languageConstraints = [.english, .japanese, .korean]
-        recognizer.processString(text)
-        let hypotheses = recognizer.languageHypotheses(withMaximum: 3)
+        nlRecognizer.reset()
+        nlRecognizer.languageConstraints = Self.autoLanguageConstraints
+        nlRecognizer.processString(text)
+        let hypotheses = nlRecognizer.languageHypotheses(withMaximum: 3)
 
         let enProb = hypotheses[.english] ?? 0
         let jaProb = hypotheses[.japanese] ?? 0
@@ -891,14 +1140,12 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
 
         switch expectedLanguage {
         case "ja":
-            var consistency: Double
+            let consistency: Double
             if script.hangulCount > 0 {
                 consistency = 0.10
             } else if script.kanaCount > 0 {
-                // 含平假名／片假名為極強日文特徵
                 consistency = min(1.0, 0.78 + 0.22 * script.kanaRatio)
             } else if script.hanCount > 0 && script.latinCount == 0 {
-                // 純漢字詞組（自動模式不含中文，日文漢字詞為合理日文輸出）
                 consistency = 0.70
             } else if script.latinCount > 0 && script.hanCount == 0 {
                 consistency = 0.15
@@ -918,11 +1165,10 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             return (boostedNL, consistency)
 
         case "ko":
-            var consistency: Double
+            let consistency: Double
             if script.kanaCount > 0 {
                 consistency = 0.10
             } else if script.hangulCount > 0 {
-                // 含韓文諺文（Hangul）為極強韓文特徵
                 consistency = min(1.0, 0.78 + 0.22 * script.hangulRatio)
             } else if script.latinCount > 0 {
                 consistency = 0.15
@@ -942,7 +1188,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             return (boostedNL, consistency)
 
         case "en":
-            var consistency: Double
+            let consistency: Double
             if script.kanaCount > 0 || script.hanCount > 0 || script.hangulCount > 0 {
                 consistency = max(0.10, script.latinRatio)
             } else if script.latinCount > 0 {
@@ -960,17 +1206,23 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         }
     }
 
-    private struct ScriptProfile {
-        let hanCount: Int
-        let kanaCount: Int
-        let hangulCount: Int
-        let latinCount: Int
-        let totalLetters: Int
+    // MARK: - Static Helpers
 
-        var hanRatio: Double { totalLetters > 0 ? Double(hanCount) / Double(totalLetters) : 0 }
-        var kanaRatio: Double { totalLetters > 0 ? Double(kanaCount) / Double(totalLetters) : 0 }
-        var hangulRatio: Double { totalLetters > 0 ? Double(hangulCount) / Double(totalLetters) : 0 }
-        var latinRatio: Double { totalLetters > 0 ? Double(latinCount) / Double(totalLetters) : 0 }
+    private static func extractWeightedConfidence(from transcription: SFTranscription) -> Float? {
+        let segments = transcription.segments
+        guard !segments.isEmpty else { return nil }
+
+        var weightedSum: Float = 0
+        var totalWeight: Float = 0
+
+        for seg in segments where seg.confidence > 0 {
+            let weight = Float(max(1, seg.substring.count))
+            weightedSum += seg.confidence * weight
+            totalWeight += weight
+        }
+
+        guard totalWeight > 0 else { return nil }
+        return weightedSum / totalWeight
     }
 
     private static func analyzeScript(_ text: String) -> ScriptProfile {
@@ -994,44 +1246,30 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 latin += 1
             }
         }
+        var compact = 0
+        for ch in text where !ch.isWhitespace && !ch.isPunctuation {
+            compact += 1
+        }
         return ScriptProfile(
             hanCount: han,
             kanaCount: kana,
             hangulCount: hangul,
             latinCount: latin,
-            totalLetters: han + kana + hangul + latin
+            totalLetters: han + kana + hangul + latin,
+            compactCharCount: compact
         )
     }
 
-    /// 跨語系長度正規化：1 個漢字／假名約等於 3.2 個拉丁字母、1 個韓文音節約等於 2.6 個拉丁字母，避免英文因字元數多而佔優勢。
-    private static func normalizedContentUnits(_ text: String) -> Double {
-        let script = analyzeScript(text)
-        let cjk = Double(script.hanCount + script.kanaCount)
-        let hangul = Double(script.hangulCount)
-        let latin = Double(script.latinCount)
-        let other = Double(max(0, text.filter { !$0.isWhitespace && !$0.isPunctuation }.count - script.totalLetters))
-        return cjk * 3.2 + hangul * 2.6 + latin + other
-    }
-
-    private static func isTinyFragment(_ text: String, languageCode: String) -> Bool {
-        if endsWithTerminalPunctuation(text) {
+    private static func isTinyFragment(compactCount: Int, endsWithTerminal: Bool, languageCode: String) -> Bool {
+        if endsWithTerminal {
             return false
         }
-        let compact = text.filter { !$0.isWhitespace && !$0.isPunctuation }
         switch languageCode {
         case "zh", "ja", "ko":
-            return compact.count <= 2
+            return compactCount <= 2
         default:
-            return compact.count <= 4
+            return compactCount <= 4
         }
-    }
-
-    private static func canonicalLanguageCode(for localeID: String) -> String {
-        let lower = localeID.lowercased()
-        if lower.hasPrefix("zh") { return "zh" }
-        if lower.hasPrefix("ja") { return "ja" }
-        if lower.hasPrefix("ko") { return "ko" }
-        return "en"
     }
 
     private static func endsWithTerminalPunctuation(_ text: String) -> Bool {

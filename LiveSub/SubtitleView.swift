@@ -23,7 +23,6 @@ struct SubtitleView: View {
                         .minimumScaleFactor(0.5)
                         .allowsTightening(true)
                         .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: false)
                         .layoutPriority(0)
                 }
 
@@ -34,18 +33,26 @@ struct SubtitleView: View {
                     .minimumScaleFactor(0.45)
                     .allowsTightening(true)
                     .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: false)
                     .layoutPriority(1)
             }
             .padding(.horizontal, metrics.horizontalPadding)
             .padding(.vertical, metrics.verticalPadding)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .background(Color.black.opacity(0.90))
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(accessibilitySummary)
         }
     }
 
     private var hasAnyOriginal: Bool {
         !translator.displayFinalizedOriginal.isEmpty || !translator.displayProvisionalOriginal.isEmpty
+    }
+
+    private var accessibilitySummary: String {
+        if translator.latestTranslated.isEmpty {
+            return "等待字幕"
+        }
+        return translator.latestTranslated
     }
 
     private var combinedOriginalText: Text {

@@ -2,10 +2,17 @@ import ReplayKit
 import AVFoundation
 import Foundation
 import Network
+import OSLog
 
 /// Broadcast Upload Extension：只負責把系統音訊轉成 16kHz mono PCM 送給主 App。
 /// 記憶體上限 50MB —— 不保留 frame、不做辨識，斷線或背壓時直接丟棄封包避免記憶體堆積。
 final class SampleHandler: RPBroadcastSampleHandler {
+    private static let initialReconnectDelay: TimeInterval = 0.30
+    private static let maxReconnectDelay: TimeInterval = 3.0
+    private static let maxInFlightSends = 8
+    private static let loopbackPort: NWEndpoint.Port = 8765
+
+    private let logger = Logger(subsystem: "com.will095614.LiveSub.Broadcast", category: "SampleHandler")
     private let networkQueue = DispatchQueue(label: "com.will095614.LiveSub.Broadcast.net", qos: .userInitiated)
     private let stateLock = NSLock()
     private let audioLock = NSLock()
@@ -16,17 +23,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var isReady = false
     private var inFlightSends = 0
     private var activeConnection: NWConnection?
-    private let maxInFlightSends = 8
 
     // 僅在 networkQueue 上存取
     private var reconnectWorkItem: DispatchWorkItem?
-    private var reconnectDelay: TimeInterval = 1.0
+    private var reconnectDelay: TimeInterval = SampleHandler.initialReconnectDelay
 
-    // 受 audioLock 保護
+    // 受 audioLock 保護（重用緩衝區與轉換器，避免每秒數十次堆積分配）
     private var converter: AVAudioConverter?
     private var sourceFormat: AVAudioFormat?
+    private var lastNativeASBD: AudioStreamBasicDescription?
     private var reusableSrcBuffer: AVAudioPCMBuffer?
     private var reusableOutBuffer: AVAudioPCMBuffer?
+    private var reusableABLMemory: UnsafeMutableRawPointer?
+    private var reusableABLCapacity = 0
 
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
@@ -39,9 +48,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
         activeConnection?.stateUpdateHandler = nil
         activeConnection?.cancel()
         reconnectWorkItem?.cancel()
+        reusableABLMemory?.deallocate()
     }
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        logger.info("Broadcast started")
         stateLock.withLock {
             isBroadcastActive = true
             isPaused = false
@@ -50,27 +61,38 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         networkQueue.async { [weak self] in
             guard let self else { return }
-            self.reconnectDelay = 1.0
+            self.reconnectDelay = Self.initialReconnectDelay
             self.connectOnNetworkQueue()
         }
     }
 
     override func broadcastPaused() {
+        logger.info("Broadcast paused")
         stateLock.withLock {
             isPaused = true
         }
     }
 
     override func broadcastResumed() {
+        logger.info("Broadcast resumed")
         audioLock.withLock {
             converter?.reset()
         }
         stateLock.withLock {
             isPaused = false
         }
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            let needsConnect = self.stateLock.withLock { self.isBroadcastActive && self.activeConnection == nil }
+            if needsConnect && self.reconnectWorkItem == nil {
+                self.reconnectDelay = Self.initialReconnectDelay
+                self.connectOnNetworkQueue()
+            }
+        }
     }
 
     override func broadcastFinished() {
+        logger.info("Broadcast finished")
         let oldConn: NWConnection? = stateLock.withLock {
             isBroadcastActive = false
             isPaused = false
@@ -91,8 +113,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
         audioLock.withLock {
             converter = nil
             sourceFormat = nil
+            lastNativeASBD = nil
             reusableSrcBuffer = nil
             reusableOutBuffer = nil
+            reusableABLMemory?.deallocate()
+            reusableABLMemory = nil
+            reusableABLCapacity = 0
         }
     }
 
@@ -103,30 +129,26 @@ final class SampleHandler: RPBroadcastSampleHandler {
         // 尚未連線或傳送佇列已滿時直接丟棄，不轉換也不堆積記憶體（避免超過 50MB 上限）
         let conn: NWConnection? = stateLock.withLock {
             guard isBroadcastActive, !isPaused, isReady,
-                  inFlightSends < maxInFlightSends,
+                  inFlightSends < Self.maxInFlightSends,
                   let activeConnection else { return nil }
             inFlightSends += 1
             return activeConnection
         }
         guard let conn else { return }
 
-        let pcm: Data? = autoreleasepool {
-            convertToPCM16(sampleBuffer)
+        let packet: Data? = autoreleasepool {
+            convertToFramedPCM16(sampleBuffer)
         }
-        guard let pcm, !pcm.isEmpty else {
+        guard let packet else {
             releaseSendSlot(for: conn)
             return
         }
 
-        var len = UInt32(pcm.count).bigEndian
-        var packet = Data(capacity: 4 + pcm.count)
-        withUnsafeBytes(of: &len) { packet.append(contentsOf: $0) }
-        packet.append(pcm)
-
         conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
             guard let self, let conn else { return }
             self.releaseSendSlot(for: conn)
-            if error != nil {
+            if let error {
+                self.logger.notice("Socket send failed: \(error.localizedDescription, privacy: .public)")
                 self.handleSendFailureOnNetworkQueue(conn)
             }
         })
@@ -153,8 +175,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 10
+        tcpOptions.keepaliveInterval = 5
+        tcpOptions.keepaliveCount = 3
         let params = NWParameters(tls: nil, tcp: tcpOptions)
-        let conn = NWConnection(host: .ipv4(.loopback), port: 8765, using: params)
+        let conn = NWConnection(host: .ipv4(.loopback), port: Self.loopbackPort, using: params)
 
         stateLock.withLock {
             activeConnection = conn
@@ -175,16 +201,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         switch state {
         case .ready:
-            reconnectDelay = 1.0
+            logger.info("Connected to LiveSub host app")
+            reconnectDelay = Self.initialReconnectDelay
             stateLock.withLock {
                 if activeConnection === conn {
                     isReady = true
                     inFlightSends = 0
                 }
             }
-        case .waiting, .failed:
+        case .waiting(let error), .failed(let error):
             // Loopback 127.0.0.1 在主 App 未監聽時會進 .waiting(ECONNREFUSED) 且不會自動重試，
             // 必須取消並排程重連，同時釋放任何未送出的緩衝區。
+            logger.notice("Connection unavailable (\(error.localizedDescription, privacy: .public)); scheduling reconnect")
             stateLock.withLock {
                 if activeConnection === conn {
                     isReady = false
@@ -228,7 +256,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         reconnectWorkItem?.cancel()
         let delay = reconnectDelay
-        reconnectDelay = min(reconnectDelay * 1.5, 3.0)
+        reconnectDelay = min(reconnectDelay * 1.6, Self.maxReconnectDelay)
 
         let item = DispatchWorkItem { [weak self] in
             self?.connectOnNetworkQueue()
@@ -245,9 +273,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    // MARK: - Audio Conversion
+    // MARK: - Audio Conversion (single-allocation framed output)
 
-    private func convertToPCM16(_ sb: CMSampleBuffer) -> Data? {
+    /// 將系統音訊轉換為 16kHz mono Int16 PCM，並直接封裝為「4-byte big-endian 長度 + PCM」單次配置封包。
+    private func convertToFramedPCM16(_ sb: CMSampleBuffer) -> Data? {
         guard let fmtDesc = CMSampleBufferGetFormatDescription(sb),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else { return nil }
 
@@ -277,38 +306,57 @@ final class SampleHandler: RPBroadcastSampleHandler {
         )
         guard sizeStatus == noErr, neededSize > 0 else { return nil }
 
-        let ablMemory = UnsafeMutableRawPointer.allocate(
-            byteCount: neededSize,
-            alignment: MemoryLayout<AudioBufferList>.alignment
-        )
-        defer { ablMemory.deallocate() }
-        let ablPtr = ablMemory.bindMemory(to: AudioBufferList.self, capacity: 1)
-
-        var blockBuffer: CMBlockBuffer?
-        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sb,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: ablPtr,
-            bufferListSize: neededSize,
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
-            blockBufferOut: &blockBuffer
-        )
-        guard status == noErr, let retainedBlock = blockBuffer else { return nil }
-
         return audioLock.withLock {
-            guard let srcFormat = AVAudioFormat(streamDescription: &nativeASBD) else { return nil }
+            let ablMemory: UnsafeMutableRawPointer
+            if let existing = reusableABLMemory, reusableABLCapacity >= neededSize {
+                ablMemory = existing
+            } else {
+                reusableABLMemory?.deallocate()
+                let allocSize = max(neededSize, 128)
+                let allocated = UnsafeMutableRawPointer.allocate(
+                    byteCount: allocSize,
+                    alignment: MemoryLayout<AudioBufferList>.alignment
+                )
+                reusableABLMemory = allocated
+                reusableABLCapacity = allocSize
+                ablMemory = allocated
+            }
+            let ablPtr = ablMemory.bindMemory(to: AudioBufferList.self, capacity: 1)
 
-            if converter == nil || sourceFormat != srcFormat {
-                converter = AVAudioConverter(from: srcFormat, to: targetFormat)
-                sourceFormat = srcFormat
+            var blockBuffer: CMBlockBuffer?
+            let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                sb,
+                bufferListSizeNeededOut: nil,
+                bufferListOut: ablPtr,
+                bufferListSize: neededSize,
+                blockBufferAllocator: kCFAllocatorDefault,
+                blockBufferMemoryAllocator: kCFAllocatorDefault,
+                flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
+                blockBufferOut: &blockBuffer
+            )
+            guard status == noErr, let retainedBlock = blockBuffer else { return nil }
+
+            let srcFormat: AVAudioFormat
+            if let cached = sourceFormat,
+               let cachedASBD = lastNativeASBD,
+               Self.asbdEquals(cachedASBD, nativeASBD) {
+                srcFormat = cached
+            } else {
+                guard let created = AVAudioFormat(streamDescription: &nativeASBD) else { return nil }
+                sourceFormat = created
+                lastNativeASBD = nativeASBD
+                converter = AVAudioConverter(from: created, to: targetFormat)
                 reusableSrcBuffer = nil
+                srcFormat = created
+            }
+
+            if converter == nil {
+                converter = AVAudioConverter(from: srcFormat, to: targetFormat)
             }
             guard let converter else { return nil }
 
             let srcBuffer: AVAudioPCMBuffer
-            if let existing = reusableSrcBuffer, existing.format == srcFormat, existing.frameCapacity >= frameCount {
+            if let existing = reusableSrcBuffer, existing.frameCapacity >= frameCount {
                 srcBuffer = existing
             } else if let created = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: frameCount) {
                 reusableSrcBuffer = created
@@ -373,7 +421,33 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
             guard convertStatus != .error, error == nil, outBuffer.frameLength > 0,
                   let channelData = outBuffer.int16ChannelData else { return nil }
-            return Data(bytes: channelData[0], count: Int(outBuffer.frameLength) * MemoryLayout<Int16>.size)
+
+            let pcmBytes = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
+            guard pcmBytes > 0 else { return nil }
+
+            var packet = Data(count: 4 + pcmBytes)
+            var lenBE = UInt32(pcmBytes).bigEndian
+            packet.withUnsafeMutableBytes { dstRaw in
+                guard let base = dstRaw.baseAddress else { return }
+                withUnsafeBytes(of: &lenBE) { headerBytes in
+                    if let headerBase = headerBytes.baseAddress {
+                        memcpy(base, headerBase, 4)
+                    }
+                }
+                memcpy(base.advanced(by: 4), channelData[0], pcmBytes)
+            }
+            return packet
         }
+    }
+
+    private static func asbdEquals(_ a: AudioStreamBasicDescription, _ b: AudioStreamBasicDescription) -> Bool {
+        a.mSampleRate == b.mSampleRate
+            && a.mFormatID == b.mFormatID
+            && a.mFormatFlags == b.mFormatFlags
+            && a.mBytesPerPacket == b.mBytesPerPacket
+            && a.mFramesPerPacket == b.mFramesPerPacket
+            && a.mBytesPerFrame == b.mBytesPerFrame
+            && a.mChannelsPerFrame == b.mChannelsPerFrame
+            && a.mBitsPerChannel == b.mBitsPerChannel
     }
 }

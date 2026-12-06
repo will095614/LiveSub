@@ -1,9 +1,9 @@
 import Foundation
-import Translation
 import NaturalLanguage
+import Translation
 
 /// PiP 浮窗顯示模式：預設「只顯示譯文」，可切換回「原文＋譯文」。
-enum SubtitleDisplayMode: String, CaseIterable, Identifiable {
+enum SubtitleDisplayMode: String, CaseIterable, Identifiable, Sendable {
     static let storageKey = "subtitleDisplayMode"
 
     case translationOnly
@@ -21,8 +21,14 @@ enum SubtitleDisplayMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum TranslatorStatusSeverity: Equatable, Sendable {
+    case none
+    case info
+    case warning
+}
+
 /// 已定案（finalized）的單段字幕；支援在 Gemini 回傳後就地升級譯文。
-struct CommittedSubtitle: Identifiable, Equatable {
+struct CommittedSubtitle: Identifiable, Equatable, Sendable {
     let id: UUID
     let original: String
     var translated: String
@@ -31,17 +37,20 @@ struct CommittedSubtitle: Identifiable, Equatable {
     var hasGeminiUpgrade: Bool
 }
 
-/// 裝置端中文繁簡判斷與轉換（使用 NaturalLanguage + ICU CFStringTransform / StringTransform）。
+/// 裝置端中文繁簡判斷與轉換（使用重用的 NaturalLanguage 辨識器 + ICU StringTransform）。
+@MainActor
 enum ChineseScriptConverter {
     private static let hansToHant = StringTransform(rawValue: "Hans-Hant")
     private static let hantToHans = StringTransform(rawValue: "Hant-Hans")
+    private static let recognizer = NLLanguageRecognizer()
+    private static let constraints: [NLLanguage] = [.traditionalChinese, .simplifiedChinese]
 
     /// 中文句子轉繁體：若本身已是繁體中文則原樣保留，若為簡體則於裝置端轉為繁體。
     static func toTraditionalIfNeeded(_ text: String, recognizerLocaleID: String) -> String {
         guard !text.isEmpty else { return text }
 
-        let recognizer = NLLanguageRecognizer()
-        recognizer.languageConstraints = [.traditionalChinese, .simplifiedChinese]
+        recognizer.reset()
+        recognizer.languageConstraints = constraints
         recognizer.processString(text)
         let hypotheses = recognizer.languageHypotheses(withMaximum: 2)
         let tradProb = hypotheses[.traditionalChinese] ?? 0
@@ -90,7 +99,8 @@ enum ChineseScriptConverter {
 }
 
 /// 翻譯引擎：
-/// - 支援即時串流局部翻譯（約 700ms 防抖／節流上限，新請求取代舊請求）
+/// - 支援即時串流局部翻譯（首段快速出字，後續 700ms 防抖／節流上限，新請求取代並取消未執行舊請求）
+/// - 定案文字若與最新暫定翻譯原文完全相同，直接沿用譯文，避免重複呼叫裝置端翻譯
 /// - 已定案（finalized）字幕保留顯示，不會被剛進來的 1 個新字覆蓋；進行中的局部譯文附加在後
 /// - 支援多語「自動（英日韓）」與單語模式
 /// - 啟用 Gemini 批次模式時，等待批次期間先顯示 Apple 暫定譯文，Gemini 回傳後就地替換
@@ -104,9 +114,8 @@ final class Translator: ObservableObject {
     @Published var partialTranslated = ""
     @Published var detectedLanguageCode = ""
     @Published var statusMessage = ""
+    @Published private(set) var statusSeverity: TranslatorStatusSeverity = .none
     @Published private(set) var readyAppleLanguages: Set<String> = []
-
-    var isAppleReady: Bool { !readyAppleLanguages.isEmpty }
 
     // 本階段設定（由 SessionController 在開始時寫入）
     var geminiEnabled = false
@@ -116,7 +125,10 @@ final class Translator: ObservableObject {
     var targetName = "繁體中文"
     var isAutoDetectMode = true
 
+    var isUsingGeminiActive: Bool { geminiActive }
+
     private struct AppleJob {
+        let id: UUID
         let text: String
         let continuation: CheckedContinuation<Result<String, Error>, Never>
     }
@@ -151,6 +163,7 @@ final class Translator: ObservableObject {
     // TranslationSession 嚴格只在 .translationTask 閉包存活期間使用，絕不外洩。
     private var appleWorkers: [String: AppleWorkerState] = [:]
     private var isPreparingAppleSession = false
+    private var preparationWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
     // 序列化的翻譯狀態
     private var sessionGeneration: UInt64 = 0
@@ -159,7 +172,7 @@ final class Translator: ObservableObject {
     private var geminiSessionDisabled = false
     private var quotaCooldownUntil: Date?
 
-    // 串流局部翻譯狀態（Item 7）
+    // 串流局部翻譯狀態
     // 分離 debounce token 與 dispatch token：排程中的防抖可被最新文字取代，
     // 但已送出執行中的暫定翻譯不會因 20ms 後又來一個新字就被白白丟棄，只有新一次派發或定案才會取代它。
     private var partialDebounceToken: UInt64 = 0
@@ -169,7 +182,11 @@ final class Translator: ObservableObject {
     private var partialTranslateTask: Task<Void, Never>?
     private var partialLanguageCode = ""
     private var partialRecognizerLocaleID = ""
-    private static let partialDebounceInterval: TimeInterval = 0.70
+    private var lastPartialTranslatedSource = ""
+    private var lastPartialTranslatedLanguage = ""
+
+    private static let initialPartialDebounceInterval: TimeInterval = 0.35
+    private static let steadyPartialDebounceInterval: TimeInterval = 0.70
 
     // Gemini 批次與 Apple 定案翻譯佇列
     private var pendingGemini: [QueuedGeminiItem] = []
@@ -197,7 +214,17 @@ final class Translator: ObservableObject {
         return true
     }
 
-    // MARK: - Display Projection (Item 5 & Item 7)
+    func setStatus(_ message: String, severity: TranslatorStatusSeverity) {
+        statusMessage = message
+        statusSeverity = message.isEmpty ? .none : severity
+    }
+
+    func clearStatus() {
+        statusMessage = ""
+        statusSeverity = .none
+    }
+
+    // MARK: - Display Projection
 
     /// 目前應顯示的已定案字幕段（若最新一句很短則保留前一句，避免單字洗掉整句）。
     private var visibleCommittedSegments: [CommittedSubtitle] {
@@ -291,27 +318,25 @@ final class Translator: ObservableObject {
             }
         }
 
-        // 序列化 prepareTranslation()，避免自動模式同時啟動英／日／韓語言包下載視窗互相衝突。
-        while isPreparingAppleSession && !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
-        guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
-
+        // 無輪詢序列化 prepareTranslation()，避免自動模式同時彈出英／日／韓語言包下載視窗互相衝突。
+        guard await acquireApplePreparationLock() else { return }
         do {
-            isPreparingAppleSession = true
-            defer { isPreparingAppleSession = false }
+            defer { releaseApplePreparationLock() }
+            guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
             try await translationSession.prepareTranslation()
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
             worker.preparationError = error.localizedDescription
+            AppLog.translation.notice("Apple Translation prepare failed (\(sourceKey, privacy: .public)): \(error.localizedDescription, privacy: .public)")
             return
         }
 
         guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
         worker.isReady = true
         readyAppleLanguages.insert(sourceKey)
+        AppLog.translation.info("Apple Translation worker ready (\(sourceKey, privacy: .public))")
 
         while !Task.isCancelled && appleWorkers[sourceKey]?.workerID == workerID {
             if !worker.jobs.isEmpty {
@@ -342,9 +367,56 @@ final class Translator: ObservableObject {
         }
     }
 
+    private func acquireApplePreparationLock() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if !isPreparingAppleSession {
+            isPreparingAppleSession = true
+            return true
+        }
+        let waiterID = UUID()
+        let acquired: Bool = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if !isPreparingAppleSession {
+                    isPreparingAppleSession = true
+                    continuation.resume(returning: true)
+                    return
+                }
+                preparationWaiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelPreparationWaiter(id: waiterID)
+            }
+        }
+        if acquired && Task.isCancelled {
+            releaseApplePreparationLock()
+            return false
+        }
+        return acquired
+    }
+
+    private func releaseApplePreparationLock() {
+        if !preparationWaiters.isEmpty {
+            let next = preparationWaiters.removeFirst()
+            next.continuation.resume(returning: true)
+        } else {
+            isPreparingAppleSession = false
+        }
+    }
+
+    private func cancelPreparationWaiter(id: UUID) {
+        guard let idx = preparationWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let removed = preparationWaiters.remove(at: idx)
+        removed.continuation.resume(returning: false)
+    }
+
     // MARK: - Session Lifecycle
 
-    /// 開始新階段前重置前文與佇列，並從 Keychain 讀取 Gemini API key（絕不硬編碼）。
+    /// 開始新階段前重置前文與佇列，並從 Keychain 讀取 Gemini API key（絕不硬編碼或寫入日誌）。
     func beginSession(
         sourceName: String,
         targetID: String,
@@ -355,14 +427,7 @@ final class Translator: ObservableObject {
         geminiModel: String
     ) {
         sessionGeneration &+= 1
-        partialDebounceToken &+= 1
-        partialDispatchToken &+= 1
-
-        partialDebounceTask?.cancel()
-        partialDebounceTask = nil
-        partialTranslateTask?.cancel()
-        partialTranslateTask = nil
-        partialWindowStart = nil
+        resetPartialScheduling()
 
         flushTimerTask?.cancel()
         flushTimerTask = nil
@@ -384,8 +449,10 @@ final class Translator: ObservableObject {
         partialTranslated = ""
         partialLanguageCode = ""
         partialRecognizerLocaleID = ""
+        lastPartialTranslatedSource = ""
+        lastPartialTranslatedLanguage = ""
         detectedLanguageCode = ""
-        statusMessage = ""
+        clearStatus()
 
         self.sourceName = sourceName
         self.targetID = targetID
@@ -405,22 +472,22 @@ final class Translator: ObservableObject {
             case .success(let key):
                 self.cachedAPIKey = key
                 if key == nil {
-                    statusMessage = "Gemini 已開啟但尚未儲存 key，目前用裝置端翻譯"
+                    setStatus("Gemini 已開啟但尚未儲存 key，目前用裝置端翻譯", severity: .warning)
                 }
             case .failure(let error):
                 self.cachedAPIKey = nil
-                statusMessage = "\(error.localizedDescription)，目前改用裝置端翻譯"
+                setStatus("\(error.localizedDescription)，目前改用裝置端翻譯", severity: .warning)
             }
         } else {
             self.cachedAPIKey = nil
         }
     }
 
-    // MARK: - Streaming Partial Translation (Item 5 & Item 7)
+    // MARK: - Streaming Partial Translation
 
     /// 語音辨識產生即時 partial 時呼叫：
     /// - 不會清除已定案的字幕
-    /// - 約 700ms 防抖／節流排程暫定翻譯，新請求取消並取代舊請求
+    /// - 首段暫定譯文以較短防抖（350ms）快速出字，後續維持 700ms 防抖／節流上限
     func updatePartial(_ transcript: SpeechTranscript) {
         let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -434,14 +501,10 @@ final class Translator: ObservableObject {
 
         // 太短的 1 字局部辨識不急著翻譯，避免閃爍並保護已定案字幕
         guard Self.hasEnoughContentForPartial(trimmed, languageCode: transcript.languageCode) else {
-            partialDebounceToken &+= 1
-            partialDispatchToken &+= 1
-            partialDebounceTask?.cancel()
-            partialDebounceTask = nil
-            partialTranslateTask?.cancel()
-            partialTranslateTask = nil
-            partialWindowStart = nil
+            resetPartialScheduling()
             partialTranslated = ""
+            lastPartialTranslatedSource = ""
+            lastPartialTranslatedLanguage = ""
             syncLatestSummaryFields()
             return
         }
@@ -452,14 +515,18 @@ final class Translator: ObservableObject {
             languageCode: transcript.languageCode,
             recognizerLocaleID: transcript.recognizerLocaleID
         ) {
-            partialDebounceToken &+= 1
-            partialDispatchToken &+= 1
-            partialDebounceTask?.cancel()
-            partialDebounceTask = nil
-            partialTranslateTask?.cancel()
-            partialTranslateTask = nil
-            partialWindowStart = nil
+            resetPartialScheduling()
             partialTranslated = local
+            lastPartialTranslatedSource = trimmed
+            lastPartialTranslatedLanguage = transcript.languageCode
+            syncLatestSummaryFields()
+            return
+        }
+
+        // 若文字與語種與剛完成翻譯的暫定結果相同，不重複排程翻譯
+        if trimmed == lastPartialTranslatedSource
+            && transcript.languageCode == lastPartialTranslatedLanguage
+            && !partialTranslated.isEmpty {
             syncLatestSummaryFields()
             return
         }
@@ -471,14 +538,18 @@ final class Translator: ObservableObject {
         partialDebounceTask?.cancel()
         partialDebounceTask = nil
 
+        let targetInterval = partialTranslated.isEmpty
+            ? Self.initialPartialDebounceInterval
+            : Self.steadyPartialDebounceInterval
+
         let now = Date()
         if partialWindowStart == nil {
             partialWindowStart = now
         }
         let elapsed = now.timeIntervalSince(partialWindowStart ?? now)
 
-        if elapsed >= Self.partialDebounceInterval {
-            // 連續講話已滿 700ms 節流上限：立刻翻譯最新 partial，避免純 trailing debounce 永遠不觸發
+        if elapsed >= targetInterval {
+            // 連續講話已滿節流上限：立刻翻譯最新 partial，避免純 trailing debounce 永遠不觸發
             partialWindowStart = nil
             dispatchPartialTranslation(
                 text: trimmed,
@@ -486,7 +557,7 @@ final class Translator: ObservableObject {
                 sessionGen: sGen
             )
         } else {
-            let remaining = max(0.12, Self.partialDebounceInterval - elapsed)
+            let remaining = max(0.12, targetInterval - elapsed)
             let delayNs = UInt64(remaining * 1_000_000_000)
             partialDebounceTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: delayNs)
@@ -502,6 +573,16 @@ final class Translator: ObservableObject {
                 )
             }
         }
+    }
+
+    private func resetPartialScheduling() {
+        partialDebounceToken &+= 1
+        partialDispatchToken &+= 1
+        partialDebounceTask?.cancel()
+        partialDebounceTask = nil
+        partialTranslateTask?.cancel()
+        partialTranslateTask = nil
+        partialWindowStart = nil
     }
 
     private func dispatchPartialTranslation(
@@ -520,16 +601,18 @@ final class Translator: ObservableObject {
                       self.sessionGeneration == sessionGen,
                       self.partialDispatchToken == dispatchToken else { return }
                 self.partialTranslated = translated
+                self.lastPartialTranslatedSource = text
+                self.lastPartialTranslatedLanguage = languageCode
                 self.syncLatestSummaryFields()
             } catch {
-                // 暫定翻譯失敗時靜默保留目前畫面，交由定案階段或下一輪 partial 處理
+                // 暫定翻譯失敗或被新請求取消時靜默保留目前畫面，交由定案階段或下一輪 partial 處理
             }
         }
     }
 
-    // MARK: - Finalized Sentence Pipeline (Items 4, 5, 7)
+    // MARK: - Finalized Sentence Pipeline
 
-    /// 依序排入辨識完成的句子（FIFO），定案後重新翻譯最終文字並鎖定為已定案段落。
+    /// 依序排入辨識完成的句子（FIFO），若暫定譯文已完整對應最終文字則直接沿用，避免重複翻譯。
     func enqueueSentence(_ transcript: SpeechTranscript) {
         let trimmed = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -539,21 +622,21 @@ final class Translator: ObservableObject {
         }
 
         // 停止進行中的 partial 排程；先記下既有暫定譯文，無縫銜接成定案段落避免瞬間空白閃爍。
-        partialDebounceToken &+= 1
-        partialDispatchToken &+= 1
-        partialDebounceTask?.cancel()
-        partialDebounceTask = nil
-        partialTranslateTask?.cancel()
-        partialTranslateTask = nil
-        partialWindowStart = nil
+        resetPartialScheduling()
 
+        let exactPartialMatch = (lastPartialTranslatedSource == trimmed
+            && lastPartialTranslatedLanguage == transcript.languageCode
+            && !partialTranslated.isEmpty)
         let carriedProvisional = (partialLanguageCode == transcript.languageCode && !partialTranslated.isEmpty)
             ? partialTranslated
             : ""
+
         partialOriginal = ""
         partialTranslated = ""
         partialLanguageCode = ""
         partialRecognizerLocaleID = ""
+        lastPartialTranslatedSource = ""
+        lastPartialTranslatedLanguage = ""
 
         // 1. 同語言或單語中文繁簡轉換
         if let local = translateLocallyIfApplicable(
@@ -578,20 +661,26 @@ final class Translator: ObservableObject {
             original: trimmed,
             translated: carriedProvisional,
             languageCode: transcript.languageCode,
-            hasAppleTranslation: false,
+            hasAppleTranslation: exactPartialMatch,
             hasGeminiUpgrade: false
         ))
 
-        // 2. Gemini 批次模式：維持原有批次節奏，同時立刻用 Apple 翻出暫定譯文先顯示，待 Gemini 回傳後就地替換。
+        if exactPartialMatch && !geminiEnabled && statusSeverity == .warning {
+            clearStatus()
+        }
+
+        // 2. Gemini 批次模式：維持原有批次節奏；若尚未有完全匹配的 Apple 暫定譯文則立刻補上，待 Gemini 回傳後就地替換。
         if geminiActive {
-            pendingAppleFinals.append(QueuedFinalItem(
-                segmentID: segID,
-                text: trimmed,
-                languageCode: transcript.languageCode,
-                recognizerLocaleID: transcript.recognizerLocaleID,
-                isProvisionalForGemini: true
-            ))
-            drainAppleQueueIfNeeded()
+            if !exactPartialMatch {
+                pendingAppleFinals.append(QueuedFinalItem(
+                    segmentID: segID,
+                    text: trimmed,
+                    languageCode: transcript.languageCode,
+                    recognizerLocaleID: transcript.recognizerLocaleID,
+                    isProvisionalForGemini: true
+                ))
+                drainAppleQueueIfNeeded()
+            }
 
             pendingGemini.append(QueuedGeminiItem(
                 segmentID: segID,
@@ -613,14 +702,16 @@ final class Translator: ObservableObject {
                 enqueueMissingAppleFinals(from: pendingGemini)
                 pendingGemini.removeAll()
             }
-            pendingAppleFinals.append(QueuedFinalItem(
-                segmentID: segID,
-                text: trimmed,
-                languageCode: transcript.languageCode,
-                recognizerLocaleID: transcript.recognizerLocaleID,
-                isProvisionalForGemini: false
-            ))
-            drainAppleQueueIfNeeded()
+            if !exactPartialMatch {
+                pendingAppleFinals.append(QueuedFinalItem(
+                    segmentID: segID,
+                    text: trimmed,
+                    languageCode: transcript.languageCode,
+                    recognizerLocaleID: transcript.recognizerLocaleID,
+                    isProvisionalForGemini: false
+                ))
+                drainAppleQueueIfNeeded()
+            }
         }
     }
 
@@ -628,15 +719,17 @@ final class Translator: ObservableObject {
     func flushRemaining(finalSpeech: SpeechTranscript? = nil) async {
         let generation = sessionGeneration
 
-        partialDebounceToken &+= 1
-        partialDispatchToken &+= 1
-        partialDebounceTask?.cancel()
-        partialDebounceTask = nil
-        partialTranslateTask?.cancel()
-        partialTranslateTask = nil
-        partialWindowStart = nil
+        resetPartialScheduling()
+        let savedPartialSource = lastPartialTranslatedSource
+        let savedPartialLang = lastPartialTranslatedLanguage
+        let savedPartialTranslation = partialTranslated
+
         partialOriginal = ""
         partialTranslated = ""
+        partialLanguageCode = ""
+        partialRecognizerLocaleID = ""
+        lastPartialTranslatedSource = ""
+        lastPartialTranslatedLanguage = ""
 
         flushTimerTask?.cancel()
         flushTimerTask = nil
@@ -668,6 +761,17 @@ final class Translator: ObservableObject {
                         hasAppleTranslation: true,
                         hasGeminiUpgrade: true
                     ))
+                } else if savedPartialSource == trimmed
+                    && savedPartialLang == finalSpeech.languageCode
+                    && !savedPartialTranslation.isEmpty {
+                    appendCommittedSegment(CommittedSubtitle(
+                        id: UUID(),
+                        original: trimmed,
+                        translated: savedPartialTranslation,
+                        languageCode: finalSpeech.languageCode,
+                        hasAppleTranslation: true,
+                        hasGeminiUpgrade: false
+                    ))
                 } else {
                     let segID = UUID()
                     appendCommittedSegment(CommittedSubtitle(
@@ -693,7 +797,7 @@ final class Translator: ObservableObject {
     }
 
     /// 檢查語言對支援狀態；不支援時回傳說明文字，支援時回傳 nil。
-    static func unsupportedReason(source: Locale.Language, target: Locale.Language) async -> String? {
+    nonisolated static func unsupportedReason(source: Locale.Language, target: Locale.Language) async -> String? {
         let availability = LanguageAvailability()
         let status = await availability.status(from: source, to: target)
         switch status {
@@ -871,7 +975,7 @@ final class Translator: ObservableObject {
                     }
                     guard !Task.isCancelled, self.sessionGeneration == generation else { return }
 
-                    self.statusMessage = ""
+                    self.clearStatus()
                     self.recentOriginals = Array((self.recentOriginals + batch.map(\.text)).suffix(3))
                 } catch is CancellationError {
                     return
@@ -881,25 +985,26 @@ final class Translator: ObservableObject {
                     let cooldown = max(retryAfter ?? 600, 60)
                     self.quotaCooldownUntil = Date().addingTimeInterval(cooldown)
                     let minutes = max(1, Int(ceil(cooldown / 60)))
-                    self.statusMessage = "Gemini 免費額度暫時用完，已自動退回裝置端翻譯（約 \(minutes) 分鐘後再試）"
+                    self.setStatus("Gemini 免費額度暫時用完，已自動退回裝置端翻譯（約 \(minutes) 分鐘後再試）", severity: .warning)
                     await self.fallbackBatchToApple(batch, generation: generation)
                 } catch GeminiError.invalidAPIKey {
                     guard self.sessionGeneration == generation else { return }
                     self.inFlightGeminiBatch = []
                     self.geminiSessionDisabled = true
-                    self.statusMessage = "Gemini API key 無效或無權限，已自動退回裝置端翻譯"
+                    self.setStatus("Gemini API key 無效或無權限，已自動退回裝置端翻譯", severity: .warning)
                     await self.fallbackBatchToApple(batch, generation: generation)
                 } catch GeminiError.invalidModel {
                     guard self.sessionGeneration == generation else { return }
                     self.inFlightGeminiBatch = []
                     self.geminiSessionDisabled = true
-                    self.statusMessage = "Gemini 模型「\(self.geminiModel)」無效，已自動退回裝置端翻譯"
+                    self.setStatus("Gemini 模型「\(self.geminiModel)」無效，已自動退回裝置端翻譯", severity: .warning)
                     await self.fallbackBatchToApple(batch, generation: generation)
                 } catch {
                     guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                     self.inFlightGeminiBatch = []
                     self.quotaCooldownUntil = Date().addingTimeInterval(60)
-                    self.statusMessage = "Gemini 連線失敗，已退回裝置端翻譯（1 分鐘後再試）"
+                    AppLog.translation.notice("Gemini batch fallback to on-device: \(error.localizedDescription, privacy: .public)")
+                    self.setStatus("Gemini 連線失敗，已退回裝置端翻譯（1 分鐘後再試）", severity: .warning)
                     await self.fallbackBatchToApple(batch, generation: generation)
                 }
             }
@@ -954,13 +1059,44 @@ final class Translator: ObservableObject {
         signal.resume()
     }
 
+    private func cancelAppleJob(id: UUID, sourceKey: String, workerID: UUID) {
+        guard let worker = appleWorkers[sourceKey], worker.workerID == workerID,
+              let idx = worker.jobs.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let job = worker.jobs.remove(at: idx)
+        job.continuation.resume(returning: .failure(CancellationError()))
+    }
+
     private func appleTranslateSingle(_ text: String, sourceKey: String) async throws -> String {
+        guard !Task.isCancelled else { throw CancellationError() }
         guard let worker = appleWorkers[sourceKey], worker.isReady else {
             throw AppleTranslationUnavailableError(reason: appleWorkers[sourceKey]?.preparationError)
         }
-        let result: Result<String, Error> = await withCheckedContinuation { continuation in
-            worker.jobs.append(AppleJob(text: text, continuation: continuation))
-            wakeAppleWorker(for: sourceKey)
+        let workerID = worker.workerID
+        let jobID = UUID()
+
+        let result: Result<String, Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: .failure(CancellationError()))
+                    return
+                }
+                guard let currentWorker = appleWorkers[sourceKey],
+                      currentWorker.workerID == workerID,
+                      currentWorker.isReady else {
+                    continuation.resume(returning: .failure(
+                        AppleTranslationUnavailableError(reason: appleWorkers[sourceKey]?.preparationError)
+                    ))
+                    return
+                }
+                currentWorker.jobs.append(AppleJob(id: jobID, text: text, continuation: continuation))
+                wakeAppleWorker(for: sourceKey)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelAppleJob(id: jobID, sourceKey: sourceKey, workerID: workerID)
+            }
         }
         return try result.get()
     }
@@ -1001,8 +1137,8 @@ final class Translator: ObservableObject {
             let translated = try await appleTranslateSingle(item.text, sourceKey: item.languageCode)
             guard sessionGeneration == generation else { return }
             updateCommittedSegment(id: item.segmentID, translated: translated, markApple: true)
-            if !geminiEnabled {
-                statusMessage = ""
+            if !geminiEnabled && statusSeverity == .warning {
+                clearStatus()
             }
         } catch is CancellationError {
             return
@@ -1014,9 +1150,9 @@ final class Translator: ObservableObject {
             }
             updateCommittedSegment(id: item.segmentID, translated: item.text, markApple: false)
             if let reason = unavailable.reason, !reason.isEmpty {
-                statusMessage = "裝置端翻譯尚未就緒：\(reason)"
+                setStatus("裝置端翻譯尚未就緒：\(reason)", severity: .warning)
             } else {
-                statusMessage = "翻譯尚未就緒（語言包下載中？）"
+                setStatus("翻譯尚未就緒（語言包下載中？）", severity: .warning)
             }
         } catch {
             guard sessionGeneration == generation else { return }
@@ -1024,20 +1160,27 @@ final class Translator: ObservableObject {
                 return
             }
             updateCommittedSegment(id: item.segmentID, translated: item.text, markApple: false)
-            statusMessage = "翻譯失敗：\(error.localizedDescription)"
+            AppLog.translation.notice("Apple Translation failed: \(error.localizedDescription, privacy: .public)")
+            setStatus("翻譯失敗：\(error.localizedDescription)", severity: .warning)
         }
     }
 
     // MARK: - Helpers
 
     private static func hasEnoughContentForPartial(_ text: String, languageCode: String) -> Bool {
-        let compact = text.filter { !$0.isWhitespace && !$0.isPunctuation }
+        let required: Int
         switch languageCode {
         case "zh", "ja", "ko":
-            return compact.count >= 2
+            required = 2
         default:
-            return compact.count >= 3
+            required = 3
         }
+        var count = 0
+        for ch in text where !ch.isWhitespace && !ch.isPunctuation {
+            count += 1
+            if count >= required { return true }
+        }
+        return false
     }
 
     /// 計算等效中文字數（1 個 CJK／假名／韓文 ≈ 1.0，1 個拉丁字母 ≈ 0.4），用於跨語系保留長度判斷。
@@ -1050,7 +1193,7 @@ final class Translator: ObservableObject {
                 || (0x3040...0x30FF).contains(v)
                 || (0xAC00...0xD7AF).contains(v) {
                 score += 1.0
-            } else if !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+            } else if !scalar.properties.isWhitespace {
                 score += 0.4
             }
         }
