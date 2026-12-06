@@ -1,5 +1,6 @@
 import AVKit
 import SwiftUI
+import UIKit
 
 /// PiP 浮窗管理：用 AVPictureInPictureVideoCallViewController 呈現任意 SwiftUI 內容，
 /// 這是 iPhone 上唯一合法的跨 App 浮動畫面。
@@ -25,8 +26,22 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         host.didMove(toParent: pipVC)
         self.pipVC = pipVC
 
-        let source = AVPictureInPictureController.ContentSource(videoCallViewController: pipVC)
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first(where: { $0.isKeyWindow })
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first
+        let sourceView = window?.rootViewController?.view ?? window ?? UIView()
+
+        let source = AVPictureInPictureController.ContentSource(
+            activeVideoCallSourceView: sourceView,
+            contentViewController: pipVC
+        )
         let controller = AVPictureInPictureController(contentSource: source)
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
         controller.delegate = self
         pipController = controller
         controller.startPictureInPicture()
