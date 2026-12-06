@@ -2,14 +2,38 @@ import SwiftUI
 import AVFoundation
 import Translation
 
-struct SourceLanguage: Identifiable, Hashable {
-    let id: String              // 語音辨識 locale 或 "auto-zh-en-ja"
+struct SourceLanguage: Identifiable, Hashable, Sendable {
+    static let storageKey = "sourceLanguageID"
+    static let legacyAutoIDs: Set<String> = ["auto-zh-en-ja"]
+
+    static let auto = SourceLanguage(
+        id: "auto-en-ja-ko",
+        translationID: "auto",
+        languageCode: "auto",
+        name: "自動（英日韓）",
+        isAutoDetect: true
+    )
+
+    let id: String              // 語音辨識 locale 或 "auto-en-ja-ko"
     let translationID: String   // Translation framework 語言代碼（中文需明確區分 zh-Hans / zh-Hant）
     let languageCode: String    // Translator 路由代碼（"en" / "ja" / "ko" / "zh" / "auto"）
     let name: String
     let isAutoDetect: Bool
 
     var translationLanguage: Locale.Language { Locale.Language(identifier: translationID) }
+
+    static func isLegacyAutoID(_ value: String) -> Bool {
+        legacyAutoIDs.contains(value)
+            || value == "auto"
+            || (value.hasPrefix("auto-") && value != auto.id)
+    }
+
+    static func migrateLegacySelectionIfNeeded(defaults: UserDefaults = .standard) {
+        guard let stored = defaults.string(forKey: storageKey) else { return }
+        if isLegacyAutoID(stored) {
+            defaults.set(auto.id, forKey: storageKey)
+        }
+    }
 }
 
 @MainActor
@@ -76,9 +100,9 @@ final class SessionController: ObservableObject {
                 unsupportedPairs.append(reason)
             }
             guard activeSessionID == sessionID else { return }
-            if targetID != "zh-Hant" && targetID != "zh-Hans",
+            if targetID != "ko",
                let reason = await Translator.unsupportedReason(
-                   source: Locale.Language(identifier: "zh-Hant"),
+                   source: Locale.Language(identifier: "ko"),
                    target: targetLanguage
                ) {
                 unsupportedPairs.append(reason)
@@ -89,6 +113,8 @@ final class SessionController: ObservableObject {
             }
         } else if isSameLanguage {
             translator.statusMessage = "來源與目標語言相同，將直接顯示即時原文"
+        } else if source.languageCode == "zh" && (targetID == "zh-Hant" || targetID == "zh-Hans") {
+            // 單一中文選項轉繁體／簡體直接由裝置端 ChineseScriptConverter 處理，無需 Apple Translation 語言對檢查
         } else if let unsupported = await Translator.unsupportedReason(
             source: source.translationLanguage,
             target: targetLanguage
@@ -117,7 +143,7 @@ final class SessionController: ObservableObject {
 
         // 3. 語音辨識引擎
         let recognitionMode: SpeechRecognitionMode = source.isAutoDetect
-            ? .autoZhEnJa
+            ? .autoEnJaKo
             : .single(localeID: source.id, languageCode: source.languageCode)
         guard let speech = SpeechEngine(mode: recognitionMode) else {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -182,10 +208,9 @@ final class SessionController: ObservableObject {
         isRunning = true
         isPiPActive = false
         if source.isAutoDetect {
-            let zhTag = speech.activeChineseLocaleID ?? "zh-TW"
             statusText = speech.supportsOnDevice
-                ? "已開始（自動中英日，中文：\(zhTag)）：點下方廣播按鈕開始分享，再切到 YouTube"
-                : "已開始（自動中英日，部分語言用伺服器辨識）：點下方廣播按鈕，再切到 YouTube"
+                ? "已開始（自動英日韓）：點下方廣播按鈕開始分享，再切到 YouTube"
+                : "已開始（自動英日韓，部分語言用伺服器辨識）：點下方廣播按鈕，再切到 YouTube"
         } else {
             statusText = speech.supportsOnDevice
                 ? "已開始：點下方廣播按鈕開始分享，再切到 YouTube"
@@ -339,14 +364,13 @@ struct ContentView: View {
         case geminiModel
     }
 
-    private static let sourceLanguageStorageKey = "sourceLanguageID"
     private static let targetLanguageStorageKey = "targetLanguageID"
     private static let geminiModelSelectionKey = "geminiModelSelection"
     private static let geminiCustomModelKey = "geminiCustomModel"
     private static let legacyGeminiModelKey = "geminiModel"
 
     @StateObject private var session = SessionController()
-    @AppStorage(ContentView.sourceLanguageStorageKey) private var sourceID = ContentView.autoSource.id
+    @AppStorage(SourceLanguage.storageKey) private var sourceID = SourceLanguage.auto.id
     @AppStorage(ContentView.targetLanguageStorageKey) private var targetID = "zh-Hant"
     @AppStorage(SubtitleDisplayMode.storageKey) private var subtitleDisplayModeRaw = SubtitleDisplayMode.translationOnly.rawValue
     @AppStorage("geminiEnabled") private var geminiEnabled = false
@@ -364,13 +388,7 @@ struct ContentView: View {
     @State private var keyJustSaved = false
     @State private var keySaveError = ""
 
-    static let autoSource = SourceLanguage(
-        id: "auto-zh-en-ja",
-        translationID: "auto",
-        languageCode: "auto",
-        name: "自動（中英日）",
-        isAutoDetect: true
-    )
+    static let autoSource = SourceLanguage.auto
 
     static let sources: [SourceLanguage] = [
         autoSource,
@@ -387,7 +405,10 @@ struct ContentView: View {
     ]
 
     private var selectedSource: SourceLanguage {
-        Self.sources.first { $0.id == sourceID } ?? Self.autoSource
+        if SourceLanguage.isLegacyAutoID(sourceID) {
+            return Self.autoSource
+        }
+        return Self.sources.first { $0.id == sourceID } ?? Self.autoSource
     }
 
     private var selectedDisplayMode: SubtitleDisplayMode {
@@ -420,7 +441,7 @@ struct ContentView: View {
                         }
                     }
                     if selectedSource.isAutoDetect {
-                        Text("中、英、日語音將自動辨識並翻譯，無需手動切換；中文若已是繁體會直接原樣顯示，簡體自動轉繁體。")
+                        Text("英、日、韓語音將自動辨識並翻譯，無需手動切換。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -539,6 +560,10 @@ struct ContentView: View {
             }
             .navigationTitle("LiveSub 即時字幕")
             .onAppear {
+                SourceLanguage.migrateLegacySelectionIfNeeded()
+                if SourceLanguage.isLegacyAutoID(sourceID) {
+                    sourceID = SourceLanguage.auto.id
+                }
                 migrateLegacyGeminiModelIfNeeded()
                 loadSavedAPIKey()
                 session.translator.displayMode = selectedDisplayMode
@@ -693,10 +718,10 @@ struct ContentView: View {
             jaTranslationConfig = (targetID == "ja")
                 ? nil
                 : TranslationSession.Configuration(source: Locale.Language(identifier: "ja"), target: targetLanguage)
-            zhTranslationConfig = (targetID == "zh-Hant" || targetID == "zh-Hans")
+            koTranslationConfig = (targetID == "ko")
                 ? nil
-                : TranslationSession.Configuration(source: Locale.Language(identifier: "zh-Hant"), target: targetLanguage)
-            koTranslationConfig = nil
+                : TranslationSession.Configuration(source: Locale.Language(identifier: "ko"), target: targetLanguage)
+            zhTranslationConfig = nil
             return
         }
 
@@ -706,6 +731,9 @@ struct ContentView: View {
         koTranslationConfig = nil
 
         guard source.translationLanguage != targetLanguage else { return }
+        if source.languageCode == "zh" && (targetID == "zh-Hant" || targetID == "zh-Hans") {
+            return
+        }
         let cfg = TranslationSession.Configuration(source: source.translationLanguage, target: targetLanguage)
         switch source.languageCode {
         case "en": enTranslationConfig = cfg

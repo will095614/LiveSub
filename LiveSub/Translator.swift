@@ -92,7 +92,7 @@ enum ChineseScriptConverter {
 /// 翻譯引擎：
 /// - 支援即時串流局部翻譯（約 700ms 防抖／節流上限，新請求取代舊請求）
 /// - 已定案（finalized）字幕保留顯示，不會被剛進來的 1 個新字覆蓋；進行中的局部譯文附加在後
-/// - 支援多語「自動（中英日）」與單語模式
+/// - 支援多語「自動（英日韓）」與單語模式
 /// - 啟用 Gemini 批次模式時，等待批次期間先顯示 Apple 暫定譯文，Gemini 回傳後就地替換
 @MainActor
 final class Translator: ObservableObject {
@@ -111,7 +111,7 @@ final class Translator: ObservableObject {
     // 本階段設定（由 SessionController 在開始時寫入）
     var geminiEnabled = false
     var geminiModel = GeminiTranslator.defaultModel
-    var sourceName = "自動（中英日）"
+    var sourceName = "自動（英日韓）"
     var targetID = "zh-Hant"
     var targetName = "繁體中文"
     var isAutoDetectMode = true
@@ -291,7 +291,7 @@ final class Translator: ObservableObject {
             }
         }
 
-        // 序列化 prepareTranslation()，避免自動模式同時啟動英／日語言包下載視窗互相衝突。
+        // 序列化 prepareTranslation()，避免自動模式同時啟動英／日／韓語言包下載視窗互相衝突。
         while isPreparingAppleSession && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -446,7 +446,7 @@ final class Translator: ObservableObject {
             return
         }
 
-        // 同語言或自動模式中文繁簡直出：裝置端零延遲直接更新暫定譯文
+        // 同語言或單語中文繁簡直出：裝置端零延遲直接更新暫定譯文
         if let local = translateLocallyIfApplicable(
             trimmed,
             languageCode: transcript.languageCode,
@@ -555,7 +555,7 @@ final class Translator: ObservableObject {
         partialLanguageCode = ""
         partialRecognizerLocaleID = ""
 
-        // 1. 同語言或自動模式中文直出／繁簡轉換
+        // 1. 同語言或單語中文繁簡轉換
         if let local = translateLocallyIfApplicable(
             trimmed,
             languageCode: transcript.languageCode,
@@ -714,20 +714,22 @@ final class Translator: ObservableObject {
         recognizerLocaleID: String
     ) -> String? {
         if !isAutoDetectMode {
-            return isSameLanguagePair ? text : nil
-        }
-
-        // 自動（中英日）模式：中文轉繁體／簡體直接於裝置端處理，目標同語種直接原樣輸出。
-        if languageCode == "zh" {
-            if targetID == "zh-Hant" {
-                return ChineseScriptConverter.toTraditionalIfNeeded(text, recognizerLocaleID: recognizerLocaleID)
+            if isSameLanguagePair {
+                return text
             }
-            if targetID == "zh-Hans" {
-                return ChineseScriptConverter.toSimplifiedIfNeeded(text, recognizerLocaleID: recognizerLocaleID)
+            // 單一語言 zh-CN 選擇轉繁體／簡體時，於裝置端直接處理繁簡轉換
+            if languageCode == "zh" {
+                if targetID == "zh-Hant" {
+                    return ChineseScriptConverter.toTraditionalIfNeeded(text, recognizerLocaleID: recognizerLocaleID)
+                }
+                if targetID == "zh-Hans" {
+                    return ChineseScriptConverter.toSimplifiedIfNeeded(text, recognizerLocaleID: recognizerLocaleID)
+                }
             }
             return nil
         }
 
+        // 自動（英日韓）模式：不使用中文繁簡轉換路徑；目標同語種直接原樣輸出。
         if languageCode == targetID {
             return text
         }
@@ -916,7 +918,7 @@ final class Translator: ObservableObject {
             default: return "外語"
             }
         }
-        return "中／英／日文"
+        return "英／日／韓文"
     }
 
     private func enqueueMissingAppleFinals(from items: [QueuedGeminiItem]) {
@@ -1031,7 +1033,7 @@ final class Translator: ObservableObject {
     private static func hasEnoughContentForPartial(_ text: String, languageCode: String) -> Bool {
         let compact = text.filter { !$0.isWhitespace && !$0.isPunctuation }
         switch languageCode {
-        case "zh", "ja":
+        case "zh", "ja", "ko":
             return compact.count >= 2
         default:
             return compact.count >= 3

@@ -8,22 +8,22 @@ struct SpeechTranscript: Equatable, Sendable {
     let text: String
     /// 標準翻譯路由代碼（"en" / "ja" / "zh" / "ko"）
     let languageCode: String
-    /// 實際使用的 SFSpeechRecognizer locale identifier（如 "zh-TW" / "zh-CN" / "en-US" / "ja-JP"）
+    /// 實際使用的 SFSpeechRecognizer locale identifier（如 "en-US" / "ja-JP" / "ko-KR" / "zh-CN"）
     let recognizerLocaleID: String
-    /// 是否來自「自動（中英日）」多語辨識模式
+    /// 是否來自「自動（英日韓）」多語辨識模式
     let isAutoDetected: Bool
 }
 
 enum SpeechRecognitionMode: Equatable {
     case single(localeID: String, languageCode: String)
-    case autoZhEnJa
+    case autoEnJaKo
 }
 
-/// 串流語音辨識：支援單一語言模式與「自動（中英日）」多辨識器仲裁模式。
+/// 串流語音辨識：支援單一語言模式與「自動（英日韓）」多辨識器仲裁模式。
 /// 所有內部狀態皆在專屬序列 queue 上存取，避免主執行緒、網路執行緒與辨識回呼之間的資料競爭。
 final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
     private enum AutoStrategy {
-        /// 預設：中／英／日三個辨識器同步接收同一串音訊，每句即時仲裁。
+        /// 預設：英／日／韓三個辨識器同步接收同一串音訊，每句即時仲裁。
         case parallelAll
         /// 降級備援：若裝置不允許三個裝置端任務同時存活，自動改為主辨識器 + 低信心／無輸出時喚起挑戰者重放緩衝音訊。
         case primaryWithChallengers
@@ -122,29 +122,9 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         slots.contains { $0.recognizer.supportsOnDeviceRecognition }
     }
 
-    var activeChineseLocaleID: String? {
-        slots.first(where: { $0.languageCode == "zh" })?.localeID
-    }
-
     var isAutoDetectMode: Bool {
-        if case .autoZhEnJa = mode { return true }
+        if case .autoEnJaKo = mode { return true }
         return false
-    }
-
-    /// 偏好使用 zh-TW（若支援裝置端辨識），否則改用支援裝置端的 zh-CN，確保離線中文辨識可用。
-    static func preferredChineseLocale() -> Locale {
-        let tw = Locale(identifier: "zh-TW")
-        if let recTW = SFSpeechRecognizer(locale: tw), recTW.supportsOnDeviceRecognition {
-            return tw
-        }
-        let cn = Locale(identifier: "zh-CN")
-        if let recCN = SFSpeechRecognizer(locale: cn), recCN.supportsOnDeviceRecognition {
-            return cn
-        }
-        if SFSpeechRecognizer(locale: tw) != nil {
-            return tw
-        }
-        return cn
     }
 
     convenience init?(locale: Locale) {
@@ -163,12 +143,11 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
             }
             builtSlots.append(RecognizerSlot(languageCode: languageCode, localeID: localeID, recognizer: recognizer))
 
-        case .autoZhEnJa:
-            let zhLocale = Self.preferredChineseLocale()
+        case .autoEnJaKo:
             let specs: [(code: String, locale: Locale)] = [
-                ("zh", zhLocale),
                 ("en", Locale(identifier: "en-US")),
                 ("ja", Locale(identifier: "ja-JP")),
+                ("ko", Locale(identifier: "ko-KR")),
             ]
             for spec in specs {
                 if let recognizer = SFSpeechRecognizer(locale: spec.locale) {
@@ -775,7 +754,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                 score = 0.65 * validation.nlMatch + 0.25 * validation.scriptConsistency + 0.10 * relativeRichness
             }
 
-            // 明顯與目標語種腳本衝突（例如中文辨識器吐出整段純英文或日文假名）時扣分
+            // 明顯與目標語種腳本衝突（例如韓文或日文辨識器吐出整段純英文，或跨語系文字混入）時扣分
             if validation.scriptConsistency < 0.35 {
                 score -= 0.18
             }
@@ -902,63 +881,76 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
     ) -> (nlMatch: Double, scriptConsistency: Double) {
         let script = analyzeScript(text)
         let recognizer = NLLanguageRecognizer()
-        recognizer.languageConstraints = [.traditionalChinese, .simplifiedChinese, .english, .japanese]
+        recognizer.languageConstraints = [.english, .japanese, .korean]
         recognizer.processString(text)
-        let hypotheses = recognizer.languageHypotheses(withMaximum: 4)
+        let hypotheses = recognizer.languageHypotheses(withMaximum: 3)
 
-        let zhProb = max(hypotheses[.traditionalChinese] ?? 0, hypotheses[.simplifiedChinese] ?? 0)
         let enProb = hypotheses[.english] ?? 0
         let jaProb = hypotheses[.japanese] ?? 0
+        let koProb = hypotheses[.korean] ?? 0
 
         switch expectedLanguage {
         case "ja":
             var consistency: Double
-            if script.kanaCount > 0 {
+            if script.hangulCount > 0 {
+                consistency = 0.10
+            } else if script.kanaCount > 0 {
                 // 含平假名／片假名為極強日文特徵
                 consistency = min(1.0, 0.78 + 0.22 * script.kanaRatio)
             } else if script.hanCount > 0 && script.latinCount == 0 {
-                // 純漢字詞組（日文也常見，但較難與中文區分）
-                consistency = 0.55
+                // 純漢字詞組（自動模式不含中文，日文漢字詞為合理日文輸出）
+                consistency = 0.70
             } else if script.latinCount > 0 && script.hanCount == 0 {
                 consistency = 0.15
             } else {
                 consistency = 0.40
             }
-            let boostedNL = script.kanaCount > 0 ? max(jaProb, 0.72) : jaProb
+            let boostedNL: Double
+            if script.hangulCount > 0 {
+                boostedNL = min(jaProb, 0.15)
+            } else if script.kanaCount > 0 {
+                boostedNL = max(jaProb, 0.72)
+            } else if script.hanCount >= 2 && script.latinCount == 0 {
+                boostedNL = max(jaProb, 0.65)
+            } else {
+                boostedNL = jaProb
+            }
             return (boostedNL, consistency)
 
-        case "zh":
+        case "ko":
             var consistency: Double
             if script.kanaCount > 0 {
                 consistency = 0.10
-            } else if script.hanCount > 0 {
-                consistency = min(1.0, 0.75 + 0.25 * script.hanRatio)
+            } else if script.hangulCount > 0 {
+                // 含韓文諺文（Hangul）為極強韓文特徵
+                consistency = min(1.0, 0.78 + 0.22 * script.hangulRatio)
             } else if script.latinCount > 0 {
                 consistency = 0.15
+            } else if script.hanCount > 0 {
+                consistency = 0.25
             } else {
                 consistency = 0.35
             }
-            // 純中文字（無假名）若被 NL 誤判少量日文，仍維持合理中文分
             let boostedNL: Double
-            if script.kanaCount == 0 && script.hanCount >= 2 {
-                boostedNL = max(zhProb, 0.60)
-            } else if script.kanaCount > 0 {
-                boostedNL = min(zhProb, 0.15)
+            if script.kanaCount > 0 {
+                boostedNL = min(koProb, 0.15)
+            } else if script.hangulCount > 0 {
+                boostedNL = max(koProb, 0.72)
             } else {
-                boostedNL = zhProb
+                boostedNL = koProb
             }
             return (boostedNL, consistency)
 
         case "en":
             var consistency: Double
-            if script.kanaCount > 0 || script.hanCount > 0 {
+            if script.kanaCount > 0 || script.hanCount > 0 || script.hangulCount > 0 {
                 consistency = max(0.10, script.latinRatio)
             } else if script.latinCount > 0 {
                 consistency = 0.95
             } else {
                 consistency = 0.35
             }
-            let boostedNL = (script.latinCount >= 3 && script.hanCount == 0 && script.kanaCount == 0)
+            let boostedNL = (script.latinCount >= 3 && script.hanCount == 0 && script.kanaCount == 0 && script.hangulCount == 0)
                 ? max(enProb, 0.58)
                 : enProb
             return (boostedNL, consistency)
@@ -971,38 +963,54 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
     private struct ScriptProfile {
         let hanCount: Int
         let kanaCount: Int
+        let hangulCount: Int
         let latinCount: Int
         let totalLetters: Int
 
         var hanRatio: Double { totalLetters > 0 ? Double(hanCount) / Double(totalLetters) : 0 }
         var kanaRatio: Double { totalLetters > 0 ? Double(kanaCount) / Double(totalLetters) : 0 }
+        var hangulRatio: Double { totalLetters > 0 ? Double(hangulCount) / Double(totalLetters) : 0 }
         var latinRatio: Double { totalLetters > 0 ? Double(latinCount) / Double(totalLetters) : 0 }
     }
 
     private static func analyzeScript(_ text: String) -> ScriptProfile {
         var han = 0
         var kana = 0
+        var hangul = 0
         var latin = 0
         for scalar in text.unicodeScalars {
             let v = scalar.value
             if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) || (0xFF66...0xFF9F).contains(v) {
                 kana += 1
+            } else if (0xAC00...0xD7AF).contains(v)
+                || (0x1100...0x11FF).contains(v)
+                || (0x3130...0x318F).contains(v)
+                || (0xA960...0xA97F).contains(v)
+                || (0xD7B0...0xD7FF).contains(v) {
+                hangul += 1
             } else if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0xF900...0xFAFF).contains(v) {
                 han += 1
             } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
                 latin += 1
             }
         }
-        return ScriptProfile(hanCount: han, kanaCount: kana, latinCount: latin, totalLetters: han + kana + latin)
+        return ScriptProfile(
+            hanCount: han,
+            kanaCount: kana,
+            hangulCount: hangul,
+            latinCount: latin,
+            totalLetters: han + kana + hangul + latin
+        )
     }
 
-    /// 跨語系長度正規化：1 個 CJK／假名約等於 3.2 個拉丁字母的語意密度，避免英文因字元數多而佔優勢。
+    /// 跨語系長度正規化：1 個漢字／假名約等於 3.2 個拉丁字母、1 個韓文音節約等於 2.6 個拉丁字母，避免英文因字元數多而佔優勢。
     private static func normalizedContentUnits(_ text: String) -> Double {
         let script = analyzeScript(text)
         let cjk = Double(script.hanCount + script.kanaCount)
+        let hangul = Double(script.hangulCount)
         let latin = Double(script.latinCount)
         let other = Double(max(0, text.filter { !$0.isWhitespace && !$0.isPunctuation }.count - script.totalLetters))
-        return cjk * 3.2 + latin + other
+        return cjk * 3.2 + hangul * 2.6 + latin + other
     }
 
     private static func isTinyFragment(_ text: String, languageCode: String) -> Bool {
@@ -1011,7 +1019,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
         }
         let compact = text.filter { !$0.isWhitespace && !$0.isPunctuation }
         switch languageCode {
-        case "zh", "ja":
+        case "zh", "ja", "ko":
             return compact.count <= 2
         default:
             return compact.count <= 4
