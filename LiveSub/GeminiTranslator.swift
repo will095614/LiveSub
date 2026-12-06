@@ -142,9 +142,40 @@ enum GeminiError: LocalizedError {
     }
 }
 
+enum GeminiModelOption: String, CaseIterable, Identifiable {
+    case flashLite35 = "gemini-3.5-flash-lite"
+    case flashLite31 = "gemini-3.1-flash-lite"
+    case custom = "custom"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .flashLite35:
+            return "gemini-3.5-flash-lite"
+        case .flashLite31:
+            return "gemini-3.1-flash-lite"
+        case .custom:
+            return "自訂"
+        }
+    }
+
+    static func resolveEffectiveModel(selectionRaw: String, customModel: String) -> String {
+        let option = GeminiModelOption(rawValue: selectionRaw) ?? .flashLite35
+        switch option {
+        case .flashLite35:
+            return GeminiModelOption.flashLite35.rawValue
+        case .flashLite31:
+            return GeminiModelOption.flashLite31.rawValue
+        case .custom:
+            return GeminiTranslator.sanitizedModel(customModel)
+        }
+    }
+}
+
 /// Gemini 批次翻譯：多句打包一次請求（省免費額度），帶前文當上下文，品質優先。
 struct GeminiTranslator {
-    static let defaultModel = "gemini-3.5-flash-lite"
+    static let defaultModel = GeminiModelOption.flashLite35.rawValue
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral

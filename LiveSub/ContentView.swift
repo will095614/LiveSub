@@ -3,9 +3,12 @@ import AVFoundation
 import Translation
 
 struct SourceLanguage: Identifiable, Hashable {
-    let id: String              // 語音辨識 locale
+    let id: String              // 語音辨識 locale 或 "auto-zh-en-ja"
     let translationID: String   // Translation framework 語言代碼（中文需明確區分 zh-Hans / zh-Hant）
+    let languageCode: String    // Translator 路由代碼（"en" / "ja" / "ko" / "zh" / "auto"）
     let name: String
+    let isAutoDetect: Bool
+
     var translationLanguage: Locale.Language { Locale.Language(identifier: translationID) }
 }
 
@@ -29,6 +32,7 @@ final class SessionController: ObservableObject {
         source: SourceLanguage,
         targetID: String,
         targetName: String,
+        displayMode: SubtitleDisplayMode,
         geminiEnabled: Bool,
         geminiModel: String
     ) async {
@@ -41,17 +45,49 @@ final class SessionController: ObservableObject {
         speechErrorText = ""
 
         let targetLanguage = Locale.Language(identifier: targetID)
-        let isSameLanguage = source.translationLanguage == targetLanguage
+        let isSameLanguage = !source.isAutoDetect && (source.translationLanguage == targetLanguage)
 
+        translator.displayMode = displayMode
         translator.beginSession(
             sourceName: source.name,
+            targetID: targetID,
             targetName: targetName,
+            isAutoDetect: source.isAutoDetect,
             isSameLanguage: isSameLanguage,
             geminiEnabled: geminiEnabled,
             geminiModel: geminiModel
         )
 
-        if isSameLanguage {
+        if source.isAutoDetect {
+            var unsupportedPairs: [String] = []
+            if targetID != "en",
+               let reason = await Translator.unsupportedReason(
+                   source: Locale.Language(identifier: "en"),
+                   target: targetLanguage
+               ) {
+                unsupportedPairs.append(reason)
+            }
+            guard activeSessionID == sessionID else { return }
+            if targetID != "ja",
+               let reason = await Translator.unsupportedReason(
+                   source: Locale.Language(identifier: "ja"),
+                   target: targetLanguage
+               ) {
+                unsupportedPairs.append(reason)
+            }
+            guard activeSessionID == sessionID else { return }
+            if targetID != "zh-Hant" && targetID != "zh-Hans",
+               let reason = await Translator.unsupportedReason(
+                   source: Locale.Language(identifier: "zh-Hant"),
+                   target: targetLanguage
+               ) {
+                unsupportedPairs.append(reason)
+            }
+            guard activeSessionID == sessionID else { return }
+            if !unsupportedPairs.isEmpty && translator.statusMessage.isEmpty {
+                translator.statusMessage = unsupportedPairs.joined(separator: "；")
+            }
+        } else if isSameLanguage {
             translator.statusMessage = "來源與目標語言相同，將直接顯示即時原文"
         } else if let unsupported = await Translator.unsupportedReason(
             source: source.translationLanguage,
@@ -80,22 +116,25 @@ final class SessionController: ObservableObject {
         }
 
         // 3. 語音辨識引擎
-        guard let speech = SpeechEngine(locale: Locale(identifier: source.id)) else {
+        let recognitionMode: SpeechRecognitionMode = source.isAutoDetect
+            ? .autoZhEnJa
+            : .single(localeID: source.id, languageCode: source.languageCode)
+        guard let speech = SpeechEngine(mode: recognitionMode) else {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             statusText = "此語言不支援語音辨識：\(source.name)"
             return
         }
 
-        speech.onPartial = { [weak self] text in
+        speech.onPartial = { [weak self] transcript in
             Task { @MainActor [weak self] in
                 guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                self.translator.partialOriginal = text
+                self.translator.updatePartial(transcript)
             }
         }
-        speech.onSentence = { [weak self] text in
+        speech.onSentence = { [weak self] transcript in
             Task { @MainActor [weak self] in
                 guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                self.translator.enqueueSentence(text)
+                self.translator.enqueueSentence(transcript)
             }
         }
         speech.onError = { [weak self] message in
@@ -142,9 +181,16 @@ final class SessionController: ObservableObject {
 
         isRunning = true
         isPiPActive = false
-        statusText = speech.supportsOnDevice
-            ? "已開始：點下方廣播按鈕開始分享，再切到 YouTube"
-            : "已開始（此語言用伺服器辨識）：點下方廣播按鈕，再切到 YouTube"
+        if source.isAutoDetect {
+            let zhTag = speech.activeChineseLocaleID ?? "zh-TW"
+            statusText = speech.supportsOnDevice
+                ? "已開始（自動中英日，中文：\(zhTag)）：點下方廣播按鈕開始分享，再切到 YouTube"
+                : "已開始（自動中英日，部分語言用伺服器辨識）：點下方廣播按鈕，再切到 YouTube"
+        } else {
+            statusText = speech.supportsOnDevice
+                ? "已開始：點下方廣播按鈕開始分享，再切到 YouTube"
+                : "已開始（此語言用伺服器辨識）：點下方廣播按鈕，再切到 YouTube"
+        }
 
         pipManager.onActiveChanged = { [weak self] active in
             guard let self, self.activeSessionID == sessionID else { return }
@@ -271,12 +317,17 @@ private struct CurrentSubtitleSection: View {
 
     var body: some View {
         Section("目前字幕") {
-            Text(translator.partialOriginal.isEmpty
-                 ? translator.latestOriginal
-                 : translator.partialOriginal)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(translator.latestTranslated)
+            if translator.isAutoDetectMode && !translator.detectedLanguageDisplayName.isEmpty {
+                Text("偵測語言：\(translator.detectedLanguageDisplayName)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if !translator.latestOriginal.isEmpty {
+                Text(translator.latestOriginal)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(translator.latestTranslated.isEmpty ? "等待字幕…" : translator.latestTranslated)
                 .font(.headline)
         }
     }
@@ -288,23 +339,45 @@ struct ContentView: View {
         case geminiModel
     }
 
+    private static let sourceLanguageStorageKey = "sourceLanguageID"
+    private static let targetLanguageStorageKey = "targetLanguageID"
+    private static let geminiModelSelectionKey = "geminiModelSelection"
+    private static let geminiCustomModelKey = "geminiCustomModel"
+    private static let legacyGeminiModelKey = "geminiModel"
+
     @StateObject private var session = SessionController()
-    @State private var source: SourceLanguage = ContentView.sources[0]
-    @State private var targetID = "zh-Hant"
-    @State private var translationConfig: TranslationSession.Configuration?
+    @AppStorage(ContentView.sourceLanguageStorageKey) private var sourceID = ContentView.autoSource.id
+    @AppStorage(ContentView.targetLanguageStorageKey) private var targetID = "zh-Hant"
+    @AppStorage(SubtitleDisplayMode.storageKey) private var subtitleDisplayModeRaw = SubtitleDisplayMode.translationOnly.rawValue
     @AppStorage("geminiEnabled") private var geminiEnabled = false
-    @AppStorage("geminiModel") private var geminiModel = GeminiTranslator.defaultModel
+    @AppStorage(ContentView.geminiModelSelectionKey) private var geminiModelSelection = GeminiModelOption.flashLite35.rawValue
+    @AppStorage(ContentView.geminiCustomModelKey) private var geminiCustomModel = ""
+
+    @State private var enTranslationConfig: TranslationSession.Configuration?
+    @State private var jaTranslationConfig: TranslationSession.Configuration?
+    @State private var zhTranslationConfig: TranslationSession.Configuration?
+    @State private var koTranslationConfig: TranslationSession.Configuration?
+
     @FocusState private var focusedField: Field?
     @State private var apiKeyText = ""
     @State private var keySaved = false
     @State private var keyJustSaved = false
     @State private var keySaveError = ""
 
+    static let autoSource = SourceLanguage(
+        id: "auto-zh-en-ja",
+        translationID: "auto",
+        languageCode: "auto",
+        name: "自動（中英日）",
+        isAutoDetect: true
+    )
+
     static let sources: [SourceLanguage] = [
-        SourceLanguage(id: "en-US", translationID: "en", name: "English"),
-        SourceLanguage(id: "ja-JP", translationID: "ja", name: "日本語"),
-        SourceLanguage(id: "ko-KR", translationID: "ko", name: "한국어"),
-        SourceLanguage(id: "zh-CN", translationID: "zh-Hans", name: "简体中文"),
+        autoSource,
+        SourceLanguage(id: "en-US", translationID: "en", languageCode: "en", name: "English", isAutoDetect: false),
+        SourceLanguage(id: "ja-JP", translationID: "ja", languageCode: "ja", name: "日本語", isAutoDetect: false),
+        SourceLanguage(id: "ko-KR", translationID: "ko", languageCode: "ko", name: "한국어", isAutoDetect: false),
+        SourceLanguage(id: "zh-CN", translationID: "zh-Hans", languageCode: "zh", name: "简体中文", isAutoDetect: false),
     ]
     static let targets: [(id: String, name: String)] = [
         ("zh-Hant", "繁體中文"),
@@ -313,13 +386,32 @@ struct ContentView: View {
         ("ja", "日本語"),
     ]
 
+    private var selectedSource: SourceLanguage {
+        Self.sources.first { $0.id == sourceID } ?? Self.autoSource
+    }
+
+    private var selectedDisplayMode: SubtitleDisplayMode {
+        SubtitleDisplayMode(rawValue: subtitleDisplayModeRaw) ?? .translationOnly
+    }
+
+    private var selectedGeminiModelOption: GeminiModelOption {
+        GeminiModelOption(rawValue: geminiModelSelection) ?? .flashLite35
+    }
+
+    private var effectiveGeminiModel: String {
+        GeminiModelOption.resolveEffectiveModel(
+            selectionRaw: geminiModelSelection,
+            customModel: geminiCustomModel
+        )
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section("語言") {
-                    Picker("來源語言（直播說的話）", selection: $source) {
+                    Picker("來源語言（直播說的話）", selection: $sourceID) {
                         ForEach(Self.sources) { lang in
-                            Text(lang.name).tag(lang)
+                            Text(lang.name).tag(lang.id)
                         }
                     }
                     Picker("翻譯成", selection: $targetID) {
@@ -327,8 +419,24 @@ struct ContentView: View {
                             Text(target.name).tag(target.id)
                         }
                     }
+                    if selectedSource.isAutoDetect {
+                        Text("中、英、日語音將自動辨識並翻譯，無需手動切換；中文若已是繁體會直接原樣顯示，簡體自動轉繁體。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .disabled(session.isRunning || session.isStarting)
+
+                Section("浮窗顯示") {
+                    Picker("顯示模式", selection: $subtitleDisplayModeRaw) {
+                        ForEach(SubtitleDisplayMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode.rawValue)
+                        }
+                    }
+                    Text("可於字幕播放中即時切換；浮窗也會依直向／橫向自動調整比例。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
 
                 Section("翻譯引擎（選用）") {
                     Toggle("Gemini 批次翻譯（品質優先）", isOn: $geminiEnabled)
@@ -343,10 +451,17 @@ struct ContentView: View {
                                     saveAPIKey()
                                 }
                             }
-                        TextField("模型", text: $geminiModel)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .focused($focusedField, equals: .geminiModel)
+                        Picker("模型", selection: $geminiModelSelection) {
+                            ForEach(GeminiModelOption.allCases) { option in
+                                Text(option.displayName).tag(option.rawValue)
+                            }
+                        }
+                        if selectedGeminiModelOption == .custom {
+                            TextField("自訂模型名稱（例：gemini-2.5-flash）", text: $geminiCustomModel)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .focused($focusedField, equals: .geminiModel)
+                        }
                         // 兩個按鈕各自獨立成 Form 列，避免同一 HStack 列在 SwiftUI Form 中點擊時同時觸發儲存與清除。
                         Button("儲存 key") {
                             saveAPIKey()
@@ -362,11 +477,11 @@ struct ContentView: View {
                         Text(keyStatusText)
                             .font(.footnote)
                             .foregroundStyle(keySaved ? Color.green : Color.secondary)
-                        Text("免費額度約每天 500 次請求（以 Google project 計，實際以 AI Studio 顯示為準）。App 滿 4 句或約 8 秒打包送一次，約可看 80 分鐘以上直播；額度用完自動退回裝置端翻譯，不中斷字幕。免費層送出的文字 Google 可能用來改善產品。")
+                        Text("免費額度約每天 500 次請求（以 Google project 計，實際以 AI Studio 顯示為準）。App 滿 4 句或約 8 秒打包送一次，等待期間會先顯示裝置端暫定譯文；額度用完自動退回裝置端翻譯，不中斷字幕。免費層送出的文字 Google 可能用來改善產品。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("目前用 Apple 裝置端翻譯：即時、離線、無限量。開啟 Gemini 模式品質較好，但字幕會一波一波出來。")
+                        Text("目前用 Apple 裝置端即時串流翻譯：離線、無限量。開啟 Gemini 模式品質較好，等待批次期間仍會先顯示裝置端暫定譯文。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -393,11 +508,12 @@ struct ContentView: View {
                             let targetName = Self.targets.first { $0.id == targetID }?.name ?? "繁體中文"
                             Task {
                                 await session.start(
-                                    source: source,
+                                    source: selectedSource,
                                     targetID: targetID,
                                     targetName: targetName,
+                                    displayMode: selectedDisplayMode,
                                     geminiEnabled: geminiEnabled,
-                                    geminiModel: geminiModel
+                                    geminiModel: effectiveGeminiModel
                                 )
                             }
                         }
@@ -423,10 +539,10 @@ struct ContentView: View {
             }
             .navigationTitle("LiveSub 即時字幕")
             .onAppear {
+                migrateLegacyGeminiModelIfNeeded()
                 loadSavedAPIKey()
-                if translationConfig == nil {
-                    updateTranslationConfig()
-                }
+                session.translator.displayMode = selectedDisplayMode
+                updateTranslationConfigs()
             }
             .onChange(of: apiKeyText) { oldValue, newValue in
                 if oldValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -440,14 +556,35 @@ struct ContentView: View {
                     loadSavedAPIKey()
                 }
             }
-            .onChange(of: source) { _, _ in
-                updateTranslationConfig()
+            .onChange(of: subtitleDisplayModeRaw) { _, _ in
+                session.translator.displayMode = selectedDisplayMode
+            }
+            .onChange(of: sourceID) { _, _ in
+                updateTranslationConfigs()
             }
             .onChange(of: targetID) { _, _ in
-                updateTranslationConfig()
+                updateTranslationConfigs()
             }
-            .translationTask(translationConfig) { translationSession in
-                await session.translator.runAppleTranslationLoop(using: translationSession)
+            .background {
+                ZStack {
+                    Color.clear
+                        .translationTask(enTranslationConfig) { translationSession in
+                            await session.translator.runAppleTranslationLoop(for: "en", using: translationSession)
+                        }
+                    Color.clear
+                        .translationTask(jaTranslationConfig) { translationSession in
+                            await session.translator.runAppleTranslationLoop(for: "ja", using: translationSession)
+                        }
+                    Color.clear
+                        .translationTask(zhTranslationConfig) { translationSession in
+                            await session.translator.runAppleTranslationLoop(for: "zh", using: translationSession)
+                        }
+                    Color.clear
+                        .translationTask(koTranslationConfig) { translationSession in
+                            await session.translator.runAppleTranslationLoop(for: "ko", using: translationSession)
+                        }
+                }
+                .allowsHitTesting(false)
             }
         }
     }
@@ -459,6 +596,23 @@ struct ContentView: View {
         return keySaved
             ? "key 已存在手機 Keychain（不會進程式碼）。"
             : "尚未儲存 key；沒 key 時自動用裝置端翻譯。"
+    }
+
+    private func migrateLegacyGeminiModelIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: Self.geminiModelSelectionKey) == nil,
+              let legacyRaw = defaults.string(forKey: Self.legacyGeminiModelKey) else { return }
+        let cleaned = legacyRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+
+        if cleaned == GeminiModelOption.flashLite35.rawValue {
+            geminiModelSelection = GeminiModelOption.flashLite35.rawValue
+        } else if cleaned == GeminiModelOption.flashLite31.rawValue {
+            geminiModelSelection = GeminiModelOption.flashLite31.rawValue
+        } else {
+            geminiModelSelection = GeminiModelOption.custom.rawValue
+            geminiCustomModel = cleaned
+        }
     }
 
     private func loadSavedAPIKey() {
@@ -528,15 +682,37 @@ struct ContentView: View {
         }
     }
 
-    private func updateTranslationConfig() {
+    private func updateTranslationConfigs() {
         let targetLanguage = Locale.Language(identifier: targetID)
-        if source.translationLanguage == targetLanguage {
-            translationConfig = nil
-        } else {
-            translationConfig = TranslationSession.Configuration(
-                source: source.translationLanguage,
-                target: targetLanguage
-            )
+        let source = selectedSource
+
+        if source.isAutoDetect {
+            enTranslationConfig = (targetID == "en")
+                ? nil
+                : TranslationSession.Configuration(source: Locale.Language(identifier: "en"), target: targetLanguage)
+            jaTranslationConfig = (targetID == "ja")
+                ? nil
+                : TranslationSession.Configuration(source: Locale.Language(identifier: "ja"), target: targetLanguage)
+            zhTranslationConfig = (targetID == "zh-Hant" || targetID == "zh-Hans")
+                ? nil
+                : TranslationSession.Configuration(source: Locale.Language(identifier: "zh-Hant"), target: targetLanguage)
+            koTranslationConfig = nil
+            return
+        }
+
+        enTranslationConfig = nil
+        jaTranslationConfig = nil
+        zhTranslationConfig = nil
+        koTranslationConfig = nil
+
+        guard source.translationLanguage != targetLanguage else { return }
+        let cfg = TranslationSession.Configuration(source: source.translationLanguage, target: targetLanguage)
+        switch source.languageCode {
+        case "en": enTranslationConfig = cfg
+        case "ja": jaTranslationConfig = cfg
+        case "zh": zhTranslationConfig = cfg
+        case "ko": koTranslationConfig = cfg
+        default: break
         }
     }
 }

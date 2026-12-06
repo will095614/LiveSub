@@ -4,11 +4,50 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+/// 追蹤 PiP 內容視圖的實際尺寸與方向轉場，協助偵測手動捏合縮放與螢幕旋轉。
+private final class SubtitlePiPViewController: AVPictureInPictureVideoCallViewController {
+    var onLayoutBoundsChanged: ((CGSize, UIWindowScene?) -> Void)?
+    var onTransitionCompleted: ((CGSize, UIWindowScene?) -> Void)?
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        onLayoutBoundsChanged?(view.bounds.size, view.window?.windowScene)
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            guard let self else { return }
+            self.onTransitionCompleted?(self.view.bounds.size, self.view.window?.windowScene)
+        }
+    }
+}
+
 /// PiP 浮窗管理：用 AVPictureInPictureVideoCallViewController 呈現任意 SwiftUI 內容，
 /// 這是 iPhone 上唯一合法的跨 App 浮動畫面。
+/// 支援依直向／橫向自動調整 preferredContentSize，同時尊重使用者手動捏合縮放後的大小。
 @MainActor
 final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
-    private static let preferredPiPSize = CGSize(width: 340, height: 140)
+    private enum PiPOrientation: Equatable {
+        case portrait
+        case landscape
+
+        /// Item 8（取代 Item 2 單一固定尺寸）：
+        /// 直向窄而偏高（360x200，適合多行換行），橫向寬扁字幕條（640x160，較大字級、較少行數）。
+        var basePreferredSize: CGSize {
+            switch self {
+            case .portrait:
+                return CGSize(width: 360, height: 200)
+            case .landscape:
+                return CGSize(width: 640, height: 160)
+            }
+        }
+
+        var aspectRatio: CGFloat {
+            basePreferredSize.width / basePreferredSize.height
+        }
+    }
+
     private static let initialStartDelay: TimeInterval = 0.15
     private static let kvoSettleDelay: TimeInterval = 0.08
     private static let retryInterval: TimeInterval = 0.30
@@ -17,16 +56,22 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private static let maxStartTimeout: TimeInterval = 8.0
 
     private var pipController: AVPictureInPictureController?
-    private var pipVC: AVPictureInPictureVideoCallViewController?
+    private var pipVC: SubtitlePiPViewController?
     private var hostController: UIViewController?
     private var sourceView: UIView?
     private var sourceViewConstraints: [NSLayoutConstraint] = []
+    private var sourceViewWidthConstraint: NSLayoutConstraint?
+    private var sourceViewHeightConstraint: NSLayoutConstraint?
     private weak var hostParentVC: UIViewController?
 
     private var possibleObservation: NSKeyValueObservation?
+    private var orientationObservers: [NSObjectProtocol] = []
+    private var isGeneratingOrientationNotifications = false
+
     private var startRetryWorkItem: DispatchWorkItem?
     private var startTimeoutWorkItem: DispatchWorkItem?
     private var stopFallbackWorkItem: DispatchWorkItem?
+    private var baselineCaptureWorkItem: DispatchWorkItem?
 
     private var pendingStart = false
     private var isStartingTransition = false
@@ -34,6 +79,15 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private var didCallStartPictureInPicture = false
     private var isRestoring = false
     private var isStopping = false
+
+    // 方向與使用者手動縮放狀態
+    private var currentOrientation: PiPOrientation = .portrait
+    private var currentPreferredSize: CGSize = PiPOrientation.portrait.basePreferredSize
+    private var userDidManuallyResize = false
+    private var userScaleFactor: CGFloat = 1.0
+    private var baselineActivePiPSize: CGSize?
+    private var lastObservedActivePiPSize: CGSize?
+    private var ignoreBoundsResizeUntil: Date = .distantPast
 
     var onStopped: (() -> Void)?
     var onFailed: ((String) -> Void)?
@@ -58,15 +112,33 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             return
         }
 
-        guard let (_, rootVC) = activeWindowAndRootViewController(),
-              let sourceView = makeSourceView(in: rootVC) else {
+        guard let (window, rootVC) = activeWindowAndRootViewController() else {
             onFailed?("找不到作用中的視窗，無法啟動浮窗")
             return
         }
 
-        let pipVC = AVPictureInPictureVideoCallViewController()
-        pipVC.preferredContentSize = Self.preferredPiPSize
+        currentOrientation = resolveInitialOrientation(for: window)
+        currentPreferredSize = currentOrientation.basePreferredSize
+        userDidManuallyResize = false
+        userScaleFactor = 1.0
+        baselineActivePiPSize = nil
+        lastObservedActivePiPSize = nil
+        ignoreBoundsResizeUntil = Date().addingTimeInterval(1.0)
+
+        guard let sourceView = makeSourceView(in: rootVC) else {
+            onFailed?("找不到作用中的視窗，無法啟動浮窗")
+            return
+        }
+
+        let pipVC = SubtitlePiPViewController()
+        pipVC.preferredContentSize = currentPreferredSize
         pipVC.view.backgroundColor = .black
+        pipVC.onLayoutBoundsChanged = { [weak self] size, pipScene in
+            self?.handlePiPLayoutBoundsChanged(size, pipScene: pipScene)
+        }
+        pipVC.onTransitionCompleted = { [weak self] size, pipScene in
+            self?.handlePiPLayoutBoundsChanged(size, pipScene: pipScene)
+        }
 
         let host = UIHostingController(rootView: content)
         host.safeAreaRegions = []
@@ -94,6 +166,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         self.pipVC = pipVC
         self.hostController = host
 
+        startObservingOrientation()
+
         let source = AVPictureInPictureController.ContentSource(
             activeVideoCallSourceView: sourceView,
             contentViewController: pipVC
@@ -118,6 +192,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             return
         }
 
+        evaluateOrientationChange(fromPiPScene: nil)
         ensureHierarchyAttached()
         beginStartSequence(for: controller)
     }
@@ -127,6 +202,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         isStartingTransition = false
         isRestoring = false
         cancelStartTimers()
+        baselineCaptureWorkItem?.cancel()
+        baselineCaptureWorkItem = nil
         possibleObservation?.invalidate()
         possibleObservation = nil
 
@@ -147,6 +224,217 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: fallback)
         } else {
             teardown()
+        }
+    }
+
+    // MARK: - Orientation & Manual Pinch-Resize Tracking (Item 8)
+
+    private func startObservingOrientation() {
+        stopObservingOrientation()
+
+        if !isGeneratingOrientationNotifications {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            isGeneratingOrientationNotifications = true
+        }
+
+        let center = NotificationCenter.default
+        let deviceObs = center.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Self.onMain { [weak self] in
+                self?.evaluateOrientationChange(fromPiPScene: nil)
+            }
+        }
+        let activeObs = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Self.onMain { [weak self] in
+                self?.evaluateOrientationChange(fromPiPScene: nil)
+            }
+        }
+        let sceneObs = center.addObserver(
+            forName: UIScene.didActivateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Self.onMain { [weak self] in
+                self?.evaluateOrientationChange(fromPiPScene: nil)
+            }
+        }
+
+        orientationObservers = [deviceObs, activeObs, sceneObs]
+    }
+
+    private func stopObservingOrientation() {
+        let center = NotificationCenter.default
+        for observer in orientationObservers {
+            center.removeObserver(observer)
+        }
+        orientationObservers.removeAll()
+
+        if isGeneratingOrientationNotifications {
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
+            isGeneratingOrientationNotifications = false
+        }
+    }
+
+    private func resolveInitialOrientation(for window: UIWindow) -> PiPOrientation {
+        if let sceneOrientation = window.windowScene?.interfaceOrientation {
+            if sceneOrientation.isLandscape { return .landscape }
+            if sceneOrientation.isPortrait { return .portrait }
+        }
+        if window.bounds.width > window.bounds.height {
+            return .landscape
+        }
+        if let device = orientation(from: UIDevice.current.orientation) {
+            return device
+        }
+        return .portrait
+    }
+
+    private func orientation(from deviceOrientation: UIDeviceOrientation) -> PiPOrientation? {
+        switch deviceOrientation {
+        case .landscapeLeft, .landscapeRight:
+            return .landscape
+        case .portrait, .portraitUpsideDown:
+            return .portrait
+        default:
+            // 忽略 faceUp / faceDown / unknown，避免平放手機時亂切方向
+            return nil
+        }
+    }
+
+    private func orientation(from interfaceOrientation: UIInterfaceOrientation) -> PiPOrientation? {
+        switch interfaceOrientation {
+        case .landscapeLeft, .landscapeRight:
+            return .landscape
+        case .portrait, .portraitUpsideDown:
+            return .portrait
+        default:
+            return nil
+        }
+    }
+
+    private func detectCurrentOrientation(fromPiPScene pipScene: UIWindowScene?) -> PiPOrientation? {
+        let appWindowScene = activeWindowAndRootViewController()?.0.windowScene
+
+        // 1. 主 App 在前景作用中時，以主視窗方向為準（可正確反映系統方向鎖定狀態）
+        if let appWindowScene, appWindowScene.activationState == .foregroundActive {
+            if let resolved = orientation(from: appWindowScene.interfaceOrientation) {
+                return resolved
+            }
+            if let bounds = activeWindowAndRootViewController()?.0.bounds, bounds.width != bounds.height {
+                return bounds.width > bounds.height ? .landscape : .portrait
+            }
+        }
+
+        // 2. App 在背景浮窗模式（例如在 YouTube 全螢幕看影片）：優先讀取實體裝置方向（不受主 App 退背景凍結影響）
+        if let device = orientation(from: UIDevice.current.orientation) {
+            return device
+        }
+
+        // 3. 若裝置平放（faceUp/unknown），參考 PiP 宿主視窗的獨立 scene 方向（若有）
+        if let pipScene,
+           pipScene !== appWindowScene,
+           let resolved = orientation(from: pipScene.interfaceOrientation) {
+            return resolved
+        }
+
+        return nil
+    }
+
+    private func evaluateOrientationChange(fromPiPScene pipScene: UIWindowScene?) {
+        guard let pipVC, !isStopping else { return }
+        guard let detected = detectCurrentOrientation(fromPiPScene: pipScene) else { return }
+
+        // 方向沒有改變時絕不重設 preferredContentSize，完整尊重使用者手動捏合縮放後的大小。
+        guard detected != currentOrientation else { return }
+
+        currentOrientation = detected
+        let targetSize = preferredSizeForOrientation(detected)
+        currentPreferredSize = targetSize
+
+        ignoreBoundsResizeUntil = Date().addingTimeInterval(0.75)
+        pipVC.preferredContentSize = targetSize
+        updateSourceViewPreferredSize(targetSize)
+
+        if isActive {
+            scheduleBaselineCapture(after: 0.80)
+        }
+    }
+
+    private func preferredSizeForOrientation(_ orientation: PiPOrientation) -> CGSize {
+        let base = orientation.basePreferredSize
+        guard userDidManuallyResize else {
+            return base
+        }
+
+        // 使用者先前手動捏合縮放過：僅在螢幕方向切換時套用新方向長寬比，同時依其縮放比例保留相近視覺大小。
+        let scaledWidth = (base.width * userScaleFactor).rounded()
+        let clampedWidth = min(max(scaledWidth, 240), 720)
+        let scaledHeight = (clampedWidth / orientation.aspectRatio).rounded()
+        let clampedHeight = min(max(scaledHeight, 100), 260)
+        return CGSize(width: clampedWidth, height: clampedHeight)
+    }
+
+    private func scheduleBaselineCapture(after delay: TimeInterval) {
+        baselineCaptureWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isActive, let size = self.pipVC?.view.bounds.size,
+                  size.width > 50, size.height > 30 else { return }
+            self.baselineActivePiPSize = size
+            self.lastObservedActivePiPSize = size
+        }
+        baselineCaptureWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func handlePiPLayoutBoundsChanged(_ newSize: CGSize, pipScene: UIWindowScene?) {
+        guard !isStopping else { return }
+
+        // 先檢查 PiP 宿主視窗是否發生方向變更
+        if let pipScene {
+            evaluateOrientationChange(fromPiPScene: pipScene)
+        }
+
+        guard isActive, newSize.width > 50, newSize.height > 30 else { return }
+        guard Date() >= ignoreBoundsResizeUntil else {
+            lastObservedActivePiPSize = newSize
+            return
+        }
+
+        guard let baseline = baselineActivePiPSize else {
+            baselineActivePiPSize = newSize
+            lastObservedActivePiPSize = newSize
+            return
+        }
+
+        let prev = lastObservedActivePiPSize ?? baseline
+        lastObservedActivePiPSize = newSize
+
+        let deltaW = abs(newSize.width - prev.width)
+        let deltaH = abs(newSize.height - prev.height)
+        guard deltaW > 10 || deltaH > 10 else { return }
+
+        let relativeScale = newSize.width / max(baseline.width, 1)
+        if abs(relativeScale - 1.0) > 0.08 {
+            userDidManuallyResize = true
+            userScaleFactor = min(max(userScaleFactor * relativeScale, 0.55), 1.45)
+            // 更新基準線，避免後續再次計算時重複乘上同一次縮放
+            baselineActivePiPSize = newSize
+        }
+    }
+
+    private func updateSourceViewPreferredSize(_ size: CGSize) {
+        sourceViewWidthConstraint?.constant = size.width
+        sourceViewHeightConstraint?.constant = size.height
+        if !isActive, let sourceView {
+            sourceView.superview?.layoutIfNeeded()
+            sourceView.layoutIfNeeded()
         }
     }
 
@@ -290,9 +578,18 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         isRestoring = false
         isStopping = false
 
+        userDidManuallyResize = false
+        userScaleFactor = 1.0
+        baselineActivePiPSize = nil
+        lastObservedActivePiPSize = nil
+        ignoreBoundsResizeUntil = .distantPast
+
         cancelStartTimers()
+        stopObservingOrientation()
         stopFallbackWorkItem?.cancel()
         stopFallbackWorkItem = nil
+        baselineCaptureWorkItem?.cancel()
+        baselineCaptureWorkItem = nil
         possibleObservation?.invalidate()
         possibleObservation = nil
 
@@ -308,6 +605,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             hostController = nil
         }
         if let pipVC {
+            pipVC.onLayoutBoundsChanged = nil
+            pipVC.onTransitionCompleted = nil
             if pipVC.parent != nil {
                 pipVC.willMove(toParent: nil)
                 pipVC.view.removeFromSuperview()
@@ -319,6 +618,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
         NSLayoutConstraint.deactivate(sourceViewConstraints)
         sourceViewConstraints.removeAll()
+        sourceViewWidthConstraint = nil
+        sourceViewHeightConstraint = nil
         sourceView?.removeFromSuperview()
         sourceView = nil
         hostParentVC = nil
@@ -375,9 +676,9 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             container.removeFromSuperview()
             rootView.insertSubview(container, at: 0)
 
-            let widthConstraint = container.widthAnchor.constraint(equalToConstant: Self.preferredPiPSize.width)
+            let widthConstraint = container.widthAnchor.constraint(equalToConstant: currentPreferredSize.width)
             widthConstraint.priority = .defaultHigh
-            let heightConstraint = container.heightAnchor.constraint(equalToConstant: Self.preferredPiPSize.height)
+            let heightConstraint = container.heightAnchor.constraint(equalToConstant: currentPreferredSize.height)
             heightConstraint.priority = .defaultHigh
 
             let constraints = [
@@ -390,6 +691,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             ]
             NSLayoutConstraint.activate(constraints)
             sourceViewConstraints = constraints
+            sourceViewWidthConstraint = widthConstraint
+            sourceViewHeightConstraint = heightConstraint
         }
         rootView.layoutIfNeeded()
         container.layoutIfNeeded()
@@ -420,7 +723,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         pipVC.view.translatesAutoresizingMaskIntoConstraints = true
         pipVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         pipVC.view.frame = sourceView.bounds.isEmpty
-            ? CGRect(origin: .zero, size: Self.preferredPiPSize)
+            ? CGRect(origin: .zero, size: currentPreferredSize)
             : sourceView.bounds
         pipVC.view.isHidden = false
         pipVC.view.alpha = 1
@@ -484,6 +787,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         Self.onMain { [weak self] in
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
             self.isStartingTransition = true
+            self.ignoreBoundsResizeUntil = Date().addingTimeInterval(0.90)
             self.startRetryWorkItem?.cancel()
             self.startRetryWorkItem = nil
             self.pipVC?.view.isHidden = false
@@ -501,6 +805,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             self.isStartingTransition = false
             self.isRestoring = false
             self.cancelStartTimers()
+            self.ignoreBoundsResizeUntil = Date().addingTimeInterval(0.65)
+            self.scheduleBaselineCapture(after: 0.70)
             self.onActiveChanged?(true)
         }
     }
@@ -540,6 +846,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         Self.onMain { [weak self] in
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
             self.isStartingTransition = false
+            self.baselineCaptureWorkItem?.cancel()
+            self.baselineCaptureWorkItem = nil
             self.onActiveChanged?(false)
 
             if self.isStopping {
