@@ -36,6 +36,7 @@ targets:
     info:
       path: BroadcastExtension/Info.plist
       properties:
+        CFBundleDisplayName: LiveSub Broadcast
         NSExtension:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
