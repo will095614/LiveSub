@@ -25,7 +25,8 @@ private final class SubtitlePiPViewController: AVPictureInPictureVideoCallViewCo
 
 /// PiP 浮窗管理：用 AVPictureInPictureVideoCallViewController 呈現任意 SwiftUI 內容，
 /// 這是 iPhone 上唯一合法的跨 App 浮動畫面。
-/// 支援依直向／橫向自動調整 preferredContentSize，同時尊重使用者手動捏合縮放後的大小。
+/// 支援依直向／橫向自動調整 preferredContentSize，並在 PiP 活躍期間透過 delegate-driven 停止並重啟 PiP
+/// 讓 AVKit／Pegasus 套用新方向長寬比，同時尊重使用者手動捏合縮放的尺寸檔位並保留全部字幕與翻譯狀態。
 @MainActor
 final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private enum PiPOrientation: Equatable {
@@ -48,12 +49,58 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
     }
 
+    /// 對應系統 PiP 捏合縮放的三個視覺檔位，供方向切換重啟後還原最接近的系統檔位。
+    private enum PiPSizeTier: Equatable {
+        case compact
+        case medium
+        case expanded
+
+        var scaleMultiplier: CGFloat {
+            switch self {
+            case .compact:
+                return 0.70
+            case .medium:
+                return 1.00
+            case .expanded:
+                return 1.35
+            }
+        }
+
+        static func closest(forEffectiveScale scale: CGFloat) -> PiPSizeTier {
+            if scale < 0.84 {
+                return .compact
+            }
+            if scale > 1.18 {
+                return .expanded
+            }
+            return .medium
+        }
+    }
+
+    private enum OrientationRestartPhase: Equatable {
+        case idle
+        case waitingForStop
+        case restartingStart
+    }
+
+    private enum OrientationTrigger {
+        case deviceNotification
+        case pipSceneOrBounds
+        case lifecycle
+    }
+
     private static let initialStartDelay: TimeInterval = 0.15
+    private static let restartStartDelay: TimeInterval = 0.20
     private static let kvoSettleDelay: TimeInterval = 0.08
     private static let retryInterval: TimeInterval = 0.30
     private static let startConfirmationDelay: TimeInterval = 0.65
     private static let maxStartAttempts = 20
+    private static let maxRestartAttempts = 10
     private static let maxStartTimeout: TimeInterval = 8.0
+    private static let maxRestartTimeout: TimeInterval = 4.5
+    private static let orientationDebounceDelay: TimeInterval = 0.25
+    private static let minRestartInterval: TimeInterval = 0.65
+    private static let restartStopFallbackDelay: TimeInterval = 2.0
 
     private var pipController: AVPictureInPictureController?
     private var pipVC: SubtitlePiPViewController?
@@ -72,6 +119,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private var startTimeoutWorkItem: DispatchWorkItem?
     private var stopFallbackWorkItem: DispatchWorkItem?
     private var baselineCaptureWorkItem: DispatchWorkItem?
+    private var orientationRestartDebounceWorkItem: DispatchWorkItem?
+    private var restartStopFallbackWorkItem: DispatchWorkItem?
 
     private var pendingStart = false
     private var isStartingTransition = false
@@ -79,12 +128,26 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private var didCallStartPictureInPicture = false
     private var isRestoring = false
     private var isStopping = false
+    private var isActiveStartForOrientationRestart = false
 
-    // 方向與使用者手動縮放狀態
+    // 方向與重啟協調狀態
     private var currentOrientation: PiPOrientation = .portrait
+    private var appliedPiPOrientation: PiPOrientation = .portrait
+    private var startingPiPOrientation: PiPOrientation = .portrait
     private var currentPreferredSize: CGSize = PiPOrientation.portrait.basePreferredSize
-    private var userDidManuallyResize = false
-    private var userScaleFactor: CGFloat = 1.0
+    private var orientationRestartPhase: OrientationRestartPhase = .idle
+    private var scheduledRestartTargetOrientation: PiPOrientation?
+    private var lastOrientationRestartDate: Date = .distantPast
+    private var needsRestartWhenForegroundActive = false
+
+    // 各方向訊號的最後已知值（僅在訊號實際變化時觸發，避免方向鎖定時不同來源互相震盪成迴圈）
+    private var lastObservedDeviceOrientation: PiPOrientation?
+    private var lastObservedPiPSceneOrientation: PiPOrientation?
+    private var lastObservedScreenOrientation: PiPOrientation?
+
+    // 使用者手動捏合縮放狀態
+    private var userSizeTier: PiPSizeTier = .medium
+    private var settledPiPSizeTier: PiPSizeTier = .medium
     private var baselineActivePiPSize: CGSize?
     private var lastObservedActivePiPSize: CGSize?
     private var ignoreBoundsResizeUntil: Date = .distantPast
@@ -117,15 +180,29 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             return
         }
 
+        // 先啟用裝置方向通知，確保讀取初始方向時即可取得實體方向感測狀態。
+        enableDeviceOrientationNotifications()
+
         currentOrientation = resolveInitialOrientation(for: window)
-        currentPreferredSize = currentOrientation.basePreferredSize
-        userDidManuallyResize = false
-        userScaleFactor = 1.0
+        appliedPiPOrientation = currentOrientation
+        startingPiPOrientation = currentOrientation
+        lastObservedDeviceOrientation = orientation(from: UIDevice.current.orientation)
+        lastObservedPiPSceneOrientation = window.windowScene.flatMap { orientation(from: $0.interfaceOrientation) }
+        lastObservedScreenOrientation = window.windowScene.flatMap { orientation(fromScreenBounds: $0.screen.bounds) }
+
+        userSizeTier = .medium
+        settledPiPSizeTier = .medium
+        currentPreferredSize = preferredSizeForOrientation(currentOrientation)
         baselineActivePiPSize = nil
         lastObservedActivePiPSize = nil
         ignoreBoundsResizeUntil = Date().addingTimeInterval(1.0)
+        orientationRestartPhase = .idle
+        scheduledRestartTargetOrientation = nil
+        lastOrientationRestartDate = .distantPast
+        needsRestartWhenForegroundActive = false
 
         guard let sourceView = makeSourceView(in: rootVC) else {
+            stopObservingOrientation()
             onFailed?("找不到作用中的視窗，無法啟動浮窗")
             return
         }
@@ -177,13 +254,14 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         controller.delegate = self
         self.pipController = controller
 
-        beginStartSequence(for: controller)
+        beginStartSequence(for: controller, isOrientationRestart: false)
     }
 
     /// 使用者從 PiP 點「返回 App」後，若想手動重新開啟浮窗可呼叫此方法。
     func resume() {
-        guard let controller = pipController, !isStopping else { return }
+        guard let controller = pipController, let pipVC, !isStopping else { return }
         guard !controller.isPictureInPictureActive else { return }
+        guard !pendingStart, !isStartingTransition else { return }
 
         do {
             try ensureAudioSessionActive()
@@ -192,16 +270,51 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             return
         }
 
-        evaluateOrientationChange(fromPiPScene: nil)
+        needsRestartWhenForegroundActive = false
+        orientationRestartPhase = .idle
+        orientationRestartDebounceWorkItem?.cancel()
+        orientationRestartDebounceWorkItem = nil
+        scheduledRestartTargetOrientation = nil
+
+        evaluateOrientationChange(trigger: .lifecycle, pipScene: nil)
+        let targetSize = preferredSizeForOrientation(currentOrientation)
+        currentPreferredSize = targetSize
+        startingPiPOrientation = currentOrientation
+
         ensureHierarchyAttached()
-        beginStartSequence(for: controller)
+        updateSourceViewPreferredSize(targetSize, forceLayout: true)
+        pipVC.preferredContentSize = targetSize
+        if let sourceView, !sourceView.bounds.isEmpty {
+            pipVC.view.frame = sourceView.bounds
+        }
+        pipVC.view.layoutIfNeeded()
+        CATransaction.flush()
+
+        if let sourceView, sourceView.window?.windowScene?.activationState == .foregroundActive {
+            let refreshedSource = AVPictureInPictureController.ContentSource(
+                activeVideoCallSourceView: sourceView,
+                contentViewController: pipVC
+            )
+            controller.contentSource = refreshedSource
+        }
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+
+        beginStartSequence(for: controller, isOrientationRestart: false)
     }
 
     func stop() {
         pendingStart = false
         isStartingTransition = false
         isRestoring = false
+        isActiveStartForOrientationRestart = false
+        orientationRestartPhase = .idle
+        needsRestartWhenForegroundActive = false
+        scheduledRestartTargetOrientation = nil
         cancelStartTimers()
+        orientationRestartDebounceWorkItem?.cancel()
+        orientationRestartDebounceWorkItem = nil
+        restartStopFallbackWorkItem?.cancel()
+        restartStopFallbackWorkItem = nil
         baselineCaptureWorkItem?.cancel()
         baselineCaptureWorkItem = nil
         possibleObservation?.invalidate()
@@ -229,22 +342,29 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
 
     // MARK: - Orientation & Manual Pinch-Resize Tracking (Item 8)
 
-    private func startObservingOrientation() {
-        stopObservingOrientation()
-
+    private func enableDeviceOrientationNotifications() {
         if !isGeneratingOrientationNotifications {
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
             isGeneratingOrientationNotifications = true
         }
+    }
 
+    private func startObservingOrientation() {
         let center = NotificationCenter.default
+        for observer in orientationObservers {
+            center.removeObserver(observer)
+        }
+        orientationObservers.removeAll()
+
+        enableDeviceOrientationNotifications()
+
         let deviceObs = center.addObserver(
             forName: UIDevice.orientationDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Self.onMain { [weak self] in
-                self?.evaluateOrientationChange(fromPiPScene: nil)
+                self?.evaluateOrientationChange(trigger: .deviceNotification, pipScene: nil)
             }
         }
         let activeObs = center.addObserver(
@@ -253,7 +373,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             queue: .main
         ) { [weak self] _ in
             Self.onMain { [weak self] in
-                self?.evaluateOrientationChange(fromPiPScene: nil)
+                self?.handleLifecycleActivation()
             }
         }
         let sceneObs = center.addObserver(
@@ -262,7 +382,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             queue: .main
         ) { [weak self] _ in
             Self.onMain { [weak self] in
-                self?.evaluateOrientationChange(fromPiPScene: nil)
+                self?.handleLifecycleActivation()
             }
         }
 
@@ -282,16 +402,31 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
     }
 
+    private func handleLifecycleActivation() {
+        guard !isStopping else { return }
+        evaluateOrientationChange(trigger: .lifecycle, pipScene: nil)
+        if needsRestartWhenForegroundActive,
+           !isActive,
+           !pendingStart,
+           !isStartingTransition,
+           orientationRestartPhase == .idle,
+           pipController != nil {
+            needsRestartWhenForegroundActive = false
+            resume()
+        }
+    }
+
     private func resolveInitialOrientation(for window: UIWindow) -> PiPOrientation {
-        if let sceneOrientation = window.windowScene?.interfaceOrientation {
-            if sceneOrientation.isLandscape { return .landscape }
-            if sceneOrientation.isPortrait { return .portrait }
-        }
-        if window.bounds.width > window.bounds.height {
-            return .landscape
-        }
+        // 優先採用實體裝置方向（已排除 faceUp/faceDown/unknown），再退回主視窗方向與尺寸
         if let device = orientation(from: UIDevice.current.orientation) {
             return device
+        }
+        if let sceneOrientation = window.windowScene?.interfaceOrientation,
+           let resolved = orientation(from: sceneOrientation) {
+            return resolved
+        }
+        if window.bounds.width != window.bounds.height {
+            return window.bounds.width > window.bounds.height ? .landscape : .portrait
         }
         return .portrait
     }
@@ -319,72 +454,361 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
     }
 
-    private func detectCurrentOrientation(fromPiPScene pipScene: UIWindowScene?) -> PiPOrientation? {
-        let appWindowScene = activeWindowAndRootViewController()?.0.windowScene
-
-        // 1. 主 App 在前景作用中時，以主視窗方向為準（可正確反映系統方向鎖定狀態）
-        if let appWindowScene, appWindowScene.activationState == .foregroundActive {
-            if let resolved = orientation(from: appWindowScene.interfaceOrientation) {
-                return resolved
-            }
-            if let bounds = activeWindowAndRootViewController()?.0.bounds, bounds.width != bounds.height {
-                return bounds.width > bounds.height ? .landscape : .portrait
-            }
+    private func orientation(fromScreenBounds bounds: CGRect) -> PiPOrientation? {
+        guard bounds.width > 1, bounds.height > 1, abs(bounds.width - bounds.height) > 1 else {
+            return nil
         }
+        return bounds.width > bounds.height ? .landscape : .portrait
+    }
 
-        // 2. App 在背景浮窗模式（例如在 YouTube 全螢幕看影片）：優先讀取實體裝置方向（不受主 App 退背景凍結影響）
-        if let device = orientation(from: UIDevice.current.orientation) {
-            return device
+    private func orientation(fromPiPBoundsFallback size: CGSize) -> PiPOrientation? {
+        guard size.width > 50, size.height > 30 else { return nil }
+        let aspect = size.width / size.height
+        if size.height > size.width * 1.05 {
+            return .portrait
         }
-
-        // 3. 若裝置平放（faceUp/unknown），參考 PiP 宿主視窗的獨立 scene 方向（若有）
-        if let pipScene,
-           pipScene !== appWindowScene,
-           let resolved = orientation(from: pipScene.interfaceOrientation) {
-            return resolved
+        if aspect >= 2.8 {
+            return .landscape
         }
-
         return nil
     }
 
-    private func evaluateOrientationChange(fromPiPScene pipScene: UIWindowScene?) {
-        guard let pipVC, !isStopping else { return }
-        guard let detected = detectCurrentOrientation(fromPiPScene: pipScene) else { return }
+    private func detectOrientationChange(
+        trigger: OrientationTrigger,
+        pipScene: UIWindowScene?,
+        pipBounds: CGSize?
+    ) -> PiPOrientation? {
+        let effectivePiPScene = pipScene ?? pipVC?.view.window?.windowScene
+        let appWindow = activeWindowAndRootViewController()?.0
+        let appWindowScene = appWindow?.windowScene
 
-        // 方向沒有改變時絕不重設 preferredContentSize，完整尊重使用者手動捏合縮放後的大小。
-        guard detected != currentOrientation else { return }
+        let deviceOrientation = orientation(from: UIDevice.current.orientation)
+        let pipSceneOrientation = effectivePiPScene.flatMap { orientation(from: $0.interfaceOrientation) }
+        let appSceneOrientation: PiPOrientation? = {
+            guard let appWindowScene, appWindowScene.activationState == .foregroundActive else { return nil }
+            if let resolved = orientation(from: appWindowScene.interfaceOrientation) {
+                return resolved
+            }
+            if let bounds = appWindow?.bounds, bounds.width != bounds.height {
+                return bounds.width > bounds.height ? .landscape : .portrait
+            }
+            return nil
+        }()
+        let screenBoundsOrientation = effectivePiPScene.flatMap { orientation(fromScreenBounds: $0.screen.bounds) }
+            ?? pipVC?.view.window.flatMap { orientation(fromScreenBounds: $0.screen.bounds) }
 
+        switch trigger {
+        case .deviceNotification:
+            // 實體裝置旋轉通知：直接以實體方向為準（不受主 App 退背景或系統直向鎖定競態影響）
+            if let deviceOrientation {
+                let changed = (deviceOrientation != lastObservedDeviceOrientation)
+                lastObservedDeviceOrientation = deviceOrientation
+                if changed || deviceOrientation != currentOrientation {
+                    return deviceOrientation
+                }
+            }
+            return nil
+
+        case .pipSceneOrBounds:
+            // 1. 先補查實體裝置方向是否有實際變化（避免背景或節流時漏接通知）
+            if let deviceOrientation, deviceOrientation != lastObservedDeviceOrientation {
+                lastObservedDeviceOrientation = deviceOrientation
+                if let pipSceneOrientation {
+                    lastObservedPiPSceneOrientation = pipSceneOrientation
+                }
+                if let screenBoundsOrientation {
+                    lastObservedScreenOrientation = screenBoundsOrientation
+                }
+                return deviceOrientation
+            }
+
+            // 2. 退回訊號 1：PiP 宿主 scene 的 interfaceOrientation 實際發生切換
+            //    （例如手機平放，或直向鎖定下在 YouTube 切換全螢幕）
+            if let pipSceneOrientation {
+                let previous = lastObservedPiPSceneOrientation
+                lastObservedPiPSceneOrientation = pipSceneOrientation
+                if previous != nil, pipSceneOrientation != previous {
+                    return pipSceneOrientation
+                }
+                if previous == nil, deviceOrientation == nil {
+                    return pipSceneOrientation
+                }
+            }
+
+            // 3. 退回訊號 2：PiP 所在螢幕的 screen.bounds 寬高比實際發生切換
+            if let screenBoundsOrientation {
+                let previous = lastObservedScreenOrientation
+                lastObservedScreenOrientation = screenBoundsOrientation
+                if previous != nil, screenBoundsOrientation != previous {
+                    return screenBoundsOrientation
+                }
+                if previous == nil, deviceOrientation == nil, pipSceneOrientation == nil {
+                    return screenBoundsOrientation
+                }
+            }
+
+            // 4. 退回訊號 3：上述訊號皆不可用時，以 PiP view bounds 明顯形態作為最後退回判斷
+            if deviceOrientation == nil, pipSceneOrientation == nil, screenBoundsOrientation == nil,
+               let pipBounds {
+                return orientation(fromPiPBoundsFallback: pipBounds)
+            }
+            return nil
+
+        case .lifecycle:
+            if let deviceOrientation {
+                lastObservedDeviceOrientation = deviceOrientation
+                return deviceOrientation
+            }
+            if let pipSceneOrientation {
+                lastObservedPiPSceneOrientation = pipSceneOrientation
+                return pipSceneOrientation
+            }
+            if let appSceneOrientation {
+                return appSceneOrientation
+            }
+            if let screenBoundsOrientation {
+                lastObservedScreenOrientation = screenBoundsOrientation
+                return screenBoundsOrientation
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    private func evaluateOrientationChange(
+        trigger: OrientationTrigger,
+        pipScene: UIWindowScene?,
+        pipBounds: CGSize? = nil
+    ) -> Bool {
+        guard let pipVC, !isStopping else { return false }
+        guard let detected = detectOrientationChange(
+            trigger: trigger,
+            pipScene: pipScene,
+            pipBounds: pipBounds
+        ) else {
+            return false
+        }
+
+        let orientationChanged = (detected != currentOrientation)
         currentOrientation = detected
         let targetSize = preferredSizeForOrientation(detected)
         currentPreferredSize = targetSize
 
-        ignoreBoundsResizeUntil = Date().addingTimeInterval(0.75)
-        pipVC.preferredContentSize = targetSize
-        updateSourceViewPreferredSize(targetSize)
-
-        if isActive {
-            scheduleBaselineCapture(after: 0.80)
+        // 若已轉回目前 PiP 實際套用的方向，取消待執行的防抖重啟（合併快速來回旋轉）
+        if detected == appliedPiPOrientation {
+            if orientationRestartPhase == .idle {
+                orientationRestartDebounceWorkItem?.cancel()
+                orientationRestartDebounceWorkItem = nil
+                scheduledRestartTargetOrientation = nil
+            }
+            if !isActive && !isStartingTransition && orientationRestartPhase == .idle {
+                pipVC.preferredContentSize = targetSize
+                updateSourceViewPreferredSize(targetSize, forceLayout: true)
+            }
+            return orientationChanged
         }
+
+        // 尚未進入 PiP（或使用者返回 App 暫停中）：直接原地更新尺寸，不觸發重啟
+        if !isActive && !isStartingTransition && orientationRestartPhase == .idle {
+            orientationRestartDebounceWorkItem?.cancel()
+            orientationRestartDebounceWorkItem = nil
+            scheduledRestartTargetOrientation = nil
+            appliedPiPOrientation = detected
+            startingPiPOrientation = detected
+            pipVC.preferredContentSize = targetSize
+            updateSourceViewPreferredSize(targetSize, forceLayout: true)
+            return true
+        }
+
+        // 正在重啟停止或啟動過場中：更新目標尺寸，由 didStop／didStart 完成後接續套用最新方向
+        if orientationRestartPhase != .idle || isStartingTransition {
+            pipVC.preferredContentSize = targetSize
+            updateSourceViewPreferredSize(targetSize, forceLayout: false)
+            return true
+        }
+
+        // PiP 活躍中：AVKit／Pegasus 僅在啟動時讀取 preferredContentSize 作為長寬比提示，
+        // 透過防抖後的 delegate-driven stop -> didStop -> start 重啟 PiP 套用新長寬比。
+        scheduleOrientationRestartIfNeeded()
+        return true
+    }
+
+    private func scheduleOrientationRestartIfNeeded() {
+        guard !isStopping, orientationRestartPhase == .idle else { return }
+        let targetOrientation = currentOrientation
+        guard targetOrientation != appliedPiPOrientation else {
+            orientationRestartDebounceWorkItem?.cancel()
+            orientationRestartDebounceWorkItem = nil
+            scheduledRestartTargetOrientation = nil
+            return
+        }
+
+        // 若已排程同一目標方向的重啟，不重複往後延遲（次要訊號確認同一方向時保持反應靈敏）
+        if orientationRestartDebounceWorkItem != nil, scheduledRestartTargetOrientation == targetOrientation {
+            return
+        }
+
+        orientationRestartDebounceWorkItem?.cancel()
+        scheduledRestartTargetOrientation = targetOrientation
+
+        let elapsed = Date().timeIntervalSince(lastOrientationRestartDate)
+        let cooldownRemaining = max(0, Self.minRestartInterval - elapsed)
+        let delay = max(Self.orientationDebounceDelay, cooldownRemaining)
+
+        let item = DispatchWorkItem { [weak self] in
+            self?.performScheduledOrientationRestart()
+        }
+        orientationRestartDebounceWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func performScheduledOrientationRestart() {
+        orientationRestartDebounceWorkItem = nil
+        scheduledRestartTargetOrientation = nil
+
+        guard !isStopping,
+              orientationRestartPhase == .idle,
+              let controller = pipController,
+              let pipVC else {
+            return
+        }
+
+        let targetOrientation = currentOrientation
+        guard targetOrientation != appliedPiPOrientation else { return }
+
+        let targetSize = preferredSizeForOrientation(targetOrientation)
+        currentPreferredSize = targetSize
+
+        // 若防抖期間已離開 PiP，僅原地更新尺寸而不自行彈出浮窗
+        guard controller.isPictureInPictureActive else {
+            if !isStartingTransition {
+                appliedPiPOrientation = targetOrientation
+                pipVC.preferredContentSize = targetSize
+                updateSourceViewPreferredSize(targetSize, forceLayout: true)
+            }
+            return
+        }
+
+        // 啟動 delegate-driven PiP 重啟：保留 hostController / SubtitleView / Translator 全部狀態
+        orientationRestartPhase = .waitingForStop
+        lastOrientationRestartDate = Date()
+        baselineCaptureWorkItem?.cancel()
+        baselineCaptureWorkItem = nil
+        ignoreBoundsResizeUntil = Date().addingTimeInterval(1.8)
+
+        pipVC.preferredContentSize = targetSize
+        updateSourceViewPreferredSize(targetSize, forceLayout: false)
+        controller.stopPictureInPicture()
+
+        restartStopFallbackWorkItem?.cancel()
+        let fallback = DispatchWorkItem { [weak self] in
+            self?.handleRestartStopFallbackTimeout()
+        }
+        restartStopFallbackWorkItem = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.restartStopFallbackDelay, execute: fallback)
+    }
+
+    private func handleRestartStopFallbackTimeout() {
+        restartStopFallbackWorkItem = nil
+        guard orientationRestartPhase == .waitingForStop, !isStopping, let controller = pipController else {
+            return
+        }
+        if !controller.isPictureInPictureActive {
+            continueOrientationRestartAfterStop(for: controller)
+        } else {
+            // 系統未執行停止請求時結束本次重啟，避免卡住或反覆嘗試形成迴圈
+            orientationRestartPhase = .idle
+            appliedPiPOrientation = currentOrientation
+            scheduleBaselineCapture(after: 0.50)
+        }
+    }
+
+    private func continueOrientationRestartAfterStop(for controller: AVPictureInPictureController) {
+        restartStopFallbackWorkItem?.cancel()
+        restartStopFallbackWorkItem = nil
+
+        guard orientationRestartPhase == .waitingForStop,
+              !isStopping,
+              let pipVC,
+              let sourceView else {
+            orientationRestartPhase = .idle
+            return
+        }
+
+        orientationRestartPhase = .restartingStart
+
+        let targetOrientation = currentOrientation
+        let targetSize = preferredSizeForOrientation(targetOrientation)
+        currentPreferredSize = targetSize
+        startingPiPOrientation = targetOrientation
+
+        // 將既有 pipVC（含既有的 UIHostingController<SubtitleView>）掛回 sourceView，
+        // 以等比例符合目標長寬比的幾何尺寸完成版面配置後再重啟 PiP。
+        ensureHierarchyAttached()
+        updateSourceViewPreferredSize(targetSize, forceLayout: true)
+        pipVC.preferredContentSize = targetSize
+        if !sourceView.bounds.isEmpty {
+            pipVC.view.frame = sourceView.bounds
+        }
+        pipVC.view.isHidden = false
+        pipVC.view.alpha = 1
+        pipVC.view.layoutIfNeeded()
+        CATransaction.flush()
+
+        // 前景時重新綁定 ContentSource（沿用同一個 sourceView 與 pipVC），強制刷新 AVKit 的尺寸快取；
+        // 背景時保留既有熱連線 proxy，提高背景重啟成功率。
+        if sourceView.window?.windowScene?.activationState == .foregroundActive {
+            let refreshedSource = AVPictureInPictureController.ContentSource(
+                activeVideoCallSourceView: sourceView,
+                contentViewController: pipVC
+            )
+            controller.contentSource = refreshedSource
+        }
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+
+        try? ensureAudioSessionActive()
+        ignoreBoundsResizeUntil = Date().addingTimeInterval(1.8)
+        beginStartSequence(for: controller, isOrientationRestart: true)
+    }
+
+    private func abortOrientationRestartGracefully() {
+        pendingStart = false
+        isStartingTransition = false
+        isActiveStartForOrientationRestart = false
+        orientationRestartPhase = .idle
+        cancelStartTimers()
+        restartStopFallbackWorkItem?.cancel()
+        restartStopFallbackWorkItem = nil
+        orientationRestartDebounceWorkItem?.cancel()
+        orientationRestartDebounceWorkItem = nil
+        scheduledRestartTargetOrientation = nil
+
+        ensureHierarchyAttached()
+        updateSourceViewPreferredSize(currentPreferredSize, forceLayout: true)
+        pipVC?.preferredContentSize = currentPreferredSize
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+
+        let isForegroundActive = sourceView?.window?.windowScene?.activationState == .foregroundActive
+        needsRestartWhenForegroundActive = !isForegroundActive
+        // 保留整個翻譯與字幕工作階段，不呼叫 teardown() 或 onStopped()/onFailed()
+        onActiveChanged?(false)
     }
 
     private func preferredSizeForOrientation(_ orientation: PiPOrientation) -> CGSize {
         let base = orientation.basePreferredSize
-        guard userDidManuallyResize else {
-            return base
-        }
-
-        // 使用者先前手動捏合縮放過：僅在螢幕方向切換時套用新方向長寬比，同時依其縮放比例保留相近視覺大小。
-        let scaledWidth = (base.width * userScaleFactor).rounded()
-        let clampedWidth = min(max(scaledWidth, 240), 720)
-        let scaledHeight = (clampedWidth / orientation.aspectRatio).rounded()
-        let clampedHeight = min(max(scaledHeight, 100), 260)
-        return CGSize(width: clampedWidth, height: clampedHeight)
+        let scale = userSizeTier.scaleMultiplier
+        // 嚴格保持目標方向長寬比（直向 1.8:1、橫向 4.0:1），並依使用者最後捏合檔位縮放尺寸提示
+        return CGSize(
+            width: (base.width * scale).rounded(),
+            height: (base.height * scale).rounded()
+        )
     }
 
     private func scheduleBaselineCapture(after delay: TimeInterval) {
         baselineCaptureWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self, self.isActive, let size = self.pipVC?.view.bounds.size,
+            guard let self, self.isActive, self.orientationRestartPhase == .idle,
+                  let size = self.pipVC?.view.bounds.size,
                   size.width > 50, size.height > 30 else { return }
             self.baselineActivePiPSize = size
             self.lastObservedActivePiPSize = size
@@ -396,12 +820,25 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private func handlePiPLayoutBoundsChanged(_ newSize: CGSize, pipScene: UIWindowScene?) {
         guard !isStopping else { return }
 
-        // 先檢查 PiP 宿主視窗是否發生方向變更
-        if let pipScene {
-            evaluateOrientationChange(fromPiPScene: pipScene)
+        // 先檢查方向訊號（PiP 宿主 scene 的 interfaceOrientation、screen bounds、PiP view bounds 退回訊號）
+        let triggeredOrientationChange = evaluateOrientationChange(
+            trigger: .pipSceneOrBounds,
+            pipScene: pipScene,
+            pipBounds: newSize
+        )
+        if triggeredOrientationChange {
+            return
         }
 
-        guard isActive, newSize.width > 50, newSize.height > 30 else { return }
+        // 重啟、過場或防抖期間不記錄捏合縮放，避免將系統重排版誤判為使用者手動縮放
+        guard isActive,
+              orientationRestartPhase == .idle,
+              !isStartingTransition,
+              orientationRestartDebounceWorkItem == nil,
+              newSize.width > 50,
+              newSize.height > 30 else {
+            return
+        }
         guard Date() >= ignoreBoundsResizeUntil else {
             lastObservedActivePiPSize = newSize
             return
@@ -414,25 +851,37 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
 
         let prev = lastObservedActivePiPSize ?? baseline
-        lastObservedActivePiPSize = newSize
-
         let deltaW = abs(newSize.width - prev.width)
         let deltaH = abs(newSize.height - prev.height)
-        guard deltaW > 10 || deltaH > 10 else { return }
+        guard deltaW > 8 || deltaH > 8 else { return }
+        lastObservedActivePiPSize = newSize
 
+        // 相對穩定基準換算使用者目前捏合檔位；僅記錄供下次方向切換時近似還原，絕不反覆重啟與使用者搶尺寸
         let relativeScale = newSize.width / max(baseline.width, 1)
-        if abs(relativeScale - 1.0) > 0.08 {
-            userDidManuallyResize = true
-            userScaleFactor = min(max(userScaleFactor * relativeScale, 0.55), 1.45)
-            // 更新基準線，避免後續再次計算時重複乘上同一次縮放
-            baselineActivePiPSize = newSize
-        }
+        let effectiveScale = settledPiPSizeTier.scaleMultiplier * relativeScale
+        userSizeTier = PiPSizeTier.closest(forEffectiveScale: effectiveScale)
     }
 
-    private func updateSourceViewPreferredSize(_ size: CGSize) {
-        sourceViewWidthConstraint?.constant = size.width
-        sourceViewHeightConstraint?.constant = size.height
-        if !isActive, let sourceView {
+    private func sourceViewSize(fitting targetSize: CGSize, in containerSize: CGSize) -> CGSize {
+        guard targetSize.width > 0, targetSize.height > 0 else {
+            return PiPOrientation.portrait.basePreferredSize
+        }
+        guard containerSize.width > 1, containerSize.height > 1 else {
+            return targetSize
+        }
+        let scale = min(1.0, containerSize.width / targetSize.width, containerSize.height / targetSize.height)
+        return CGSize(
+            width: max((targetSize.width * scale).rounded(.down), 1),
+            height: max((targetSize.height * scale).rounded(.down), 1)
+        )
+    }
+
+    private func updateSourceViewPreferredSize(_ size: CGSize, forceLayout: Bool) {
+        let containerBounds = sourceView?.superview?.bounds.size ?? .zero
+        let fitted = sourceViewSize(fitting: size, in: containerBounds)
+        sourceViewWidthConstraint?.constant = fitted.width
+        sourceViewHeightConstraint?.constant = fitted.height
+        if (forceLayout || !isActive), let sourceView {
             sourceView.superview?.layoutIfNeeded()
             sourceView.layoutIfNeeded()
         }
@@ -446,19 +895,24 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         try audioSession.setActive(true)
     }
 
-    private func beginStartSequence(for controller: AVPictureInPictureController) {
+    private func beginStartSequence(
+        for controller: AVPictureInPictureController,
+        isOrientationRestart: Bool
+    ) {
         pendingStart = true
         isStartingTransition = false
         startAttempts = 0
         didCallStartPictureInPicture = false
         isRestoring = false
         isStopping = false
+        isActiveStartForOrientationRestart = isOrientationRestart
 
         observePossibleState(for: controller)
         scheduleStartTimeout()
-        // 不在建立 AVPictureInPictureController 的同一個 RunLoop tick 同步呼叫 startPictureInPicture()，
-        // 避免 Pegasus XPC 尚未完成握手而被靜默忽略。
-        scheduleNextStartAttempt(after: Self.initialStartDelay)
+        // 不在建立或剛停止 AVPictureInPictureController 的同一個 RunLoop tick 同步呼叫 startPictureInPicture()，
+        // 避免 Pegasus XPC 尚未完成握手或前一個 PiP 視窗尚未完全釋放而被靜默忽略。
+        let delay = isOrientationRestart ? Self.restartStartDelay : Self.initialStartDelay
+        scheduleNextStartAttempt(after: delay)
     }
 
     private func observePossibleState(for controller: AVPictureInPictureController) {
@@ -476,11 +930,14 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         guard pendingStart, !isStopping, !isStartingTransition, let controller = pipController else { return }
         guard !controller.isPictureInPictureActive else {
             pendingStart = false
+            isActiveStartForOrientationRestart = false
+            orientationRestartPhase = .idle
             cancelStartTimers()
             return
         }
         if controller.isPictureInPicturePossible && !didCallStartPictureInPicture {
-            scheduleNextStartAttempt(after: Self.kvoSettleDelay)
+            let delay = isActiveStartForOrientationRestart ? Self.restartStartDelay : Self.kvoSettleDelay
+            scheduleNextStartAttempt(after: delay)
         }
     }
 
@@ -497,35 +954,43 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         guard pendingStart, !isStopping, !isStartingTransition, let controller = pipController else { return }
         guard !controller.isPictureInPictureActive else {
             pendingStart = false
+            isActiveStartForOrientationRestart = false
+            orientationRestartPhase = .idle
             cancelStartTimers()
             return
         }
 
-        guard startAttempts < Self.maxStartAttempts else {
+        let maxAttempts = isActiveStartForOrientationRestart ? Self.maxRestartAttempts : Self.maxStartAttempts
+        guard startAttempts < maxAttempts else {
             failStartDueToReadiness(controller: controller)
             return
         }
         startAttempts += 1
 
         ensureHierarchyAttached()
-        sourceView?.superview?.layoutIfNeeded()
-        sourceView?.layoutIfNeeded()
+        updateSourceViewPreferredSize(currentPreferredSize, forceLayout: true)
+        if let pipVC, let sourceView, !sourceView.bounds.isEmpty {
+            pipVC.preferredContentSize = currentPreferredSize
+            pipVC.view.frame = sourceView.bounds
+            pipVC.view.layoutIfNeeded()
+        }
         CATransaction.flush()
 
-        let sourceReady = isSourceViewReadyForPiP()
+        let sourceReady = isSourceViewReadyForPiP(allowBackground: isActiveStartForOrientationRestart)
         if sourceReady && controller.isPictureInPicturePossible {
             try? ensureAudioSessionActive()
+            startingPiPOrientation = currentOrientation
             didCallStartPictureInPicture = true
             controller.startPictureInPicture()
 
             // 若系統在初始化過渡期靜默忽略本次呼叫，於有限次數內重試。
-            if startAttempts < Self.maxStartAttempts {
+            if startAttempts < maxAttempts {
                 scheduleNextStartAttempt(after: Self.startConfirmationDelay)
             }
             return
         }
 
-        if startAttempts < Self.maxStartAttempts {
+        if startAttempts < maxAttempts {
             scheduleNextStartAttempt(after: Self.retryInterval)
         } else {
             failStartDueToReadiness(controller: controller)
@@ -534,15 +999,21 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
 
     private func scheduleStartTimeout() {
         startTimeoutWorkItem?.cancel()
+        let timeout = isActiveStartForOrientationRestart ? Self.maxRestartTimeout : Self.maxStartTimeout
         let item = DispatchWorkItem { [weak self] in
             guard let self, !self.isStopping, !self.isActive, let controller = self.pipController else { return }
             self.failStartDueToReadiness(controller: controller)
         }
         startTimeoutWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.maxStartTimeout, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: item)
     }
 
     private func failStartDueToReadiness(controller: AVPictureInPictureController) {
+        if isActiveStartForOrientationRestart || orientationRestartPhase != .idle {
+            abortOrientationRestartGracefully()
+            return
+        }
+
         let possible = controller.isPictureInPicturePossible
         let inWindow = sourceView?.window != nil
         let sceneActive = sourceView?.window?.windowScene?.activationState == .foregroundActive
@@ -577,9 +1048,18 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         didCallStartPictureInPicture = false
         isRestoring = false
         isStopping = false
+        isActiveStartForOrientationRestart = false
 
-        userDidManuallyResize = false
-        userScaleFactor = 1.0
+        orientationRestartPhase = .idle
+        scheduledRestartTargetOrientation = nil
+        lastOrientationRestartDate = .distantPast
+        needsRestartWhenForegroundActive = false
+        lastObservedDeviceOrientation = nil
+        lastObservedPiPSceneOrientation = nil
+        lastObservedScreenOrientation = nil
+
+        userSizeTier = .medium
+        settledPiPSizeTier = .medium
         baselineActivePiPSize = nil
         lastObservedActivePiPSize = nil
         ignoreBoundsResizeUntil = .distantPast
@@ -590,6 +1070,10 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         stopFallbackWorkItem = nil
         baselineCaptureWorkItem?.cancel()
         baselineCaptureWorkItem = nil
+        orientationRestartDebounceWorkItem?.cancel()
+        orientationRestartDebounceWorkItem = nil
+        restartStopFallbackWorkItem?.cancel()
+        restartStopFallbackWorkItem = nil
         possibleObservation?.invalidate()
         possibleObservation = nil
 
@@ -625,13 +1109,16 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         hostParentVC = nil
     }
 
-    private func isSourceViewReadyForPiP() -> Bool {
+    private func isSourceViewReadyForPiP(allowBackground: Bool) -> Bool {
         guard let sourceView,
               let window = sourceView.window,
               !sourceView.isHidden,
               !window.isHidden,
               !sourceView.bounds.isEmpty else {
             return false
+        }
+        if allowBackground {
+            return true
         }
         return window.windowScene?.activationState == .foregroundActive
     }
@@ -676,9 +1163,10 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             container.removeFromSuperview()
             rootView.insertSubview(container, at: 0)
 
-            let widthConstraint = container.widthAnchor.constraint(equalToConstant: currentPreferredSize.width)
+            let fittedSize = sourceViewSize(fitting: currentPreferredSize, in: rootView.bounds.size)
+            let widthConstraint = container.widthAnchor.constraint(equalToConstant: fittedSize.width)
             widthConstraint.priority = .defaultHigh
-            let heightConstraint = container.heightAnchor.constraint(equalToConstant: currentPreferredSize.height)
+            let heightConstraint = container.heightAnchor.constraint(equalToConstant: fittedSize.height)
             heightConstraint.priority = .defaultHigh
 
             let constraints = [
@@ -787,6 +1275,9 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         Self.onMain { [weak self] in
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
             self.isStartingTransition = true
+            if self.orientationRestartPhase == .idle && !self.pendingStart {
+                self.startingPiPOrientation = self.currentOrientation
+            }
             self.ignoreBoundsResizeUntil = Date().addingTimeInterval(0.90)
             self.startRetryWorkItem?.cancel()
             self.startRetryWorkItem = nil
@@ -804,10 +1295,22 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             self.pendingStart = false
             self.isStartingTransition = false
             self.isRestoring = false
+            self.isActiveStartForOrientationRestart = false
+            self.needsRestartWhenForegroundActive = false
+            self.orientationRestartPhase = .idle
+            self.appliedPiPOrientation = self.startingPiPOrientation
+            self.settledPiPSizeTier = self.userSizeTier
+            self.baselineActivePiPSize = nil
+            self.lastObservedActivePiPSize = nil
             self.cancelStartTimers()
-            self.ignoreBoundsResizeUntil = Date().addingTimeInterval(0.65)
-            self.scheduleBaselineCapture(after: 0.70)
+            self.ignoreBoundsResizeUntil = Date().addingTimeInterval(0.75)
+            self.scheduleBaselineCapture(after: 0.80)
             self.onActiveChanged?(true)
+
+            // 若啟動或重啟期間裝置又旋轉至新方向，待啟動完成後依防抖與最小間隔補排一次重啟。
+            if self.currentOrientation != self.appliedPiPOrientation {
+                self.scheduleOrientationRestartIfNeeded()
+            }
         }
     }
 
@@ -820,6 +1323,17 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         let message = "\(error.localizedDescription) [\(nsError.domain) \(nsError.code)]"
         Self.onMain { [weak self] in
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID, !self.isStopping else { return }
+
+            if self.isActiveStartForOrientationRestart || self.orientationRestartPhase == .restartingStart {
+                self.isStartingTransition = false
+                if self.pendingStart && self.startAttempts < Self.maxRestartAttempts {
+                    self.scheduleNextStartAttempt(after: Self.retryInterval)
+                } else {
+                    self.abortOrientationRestartGracefully()
+                }
+                return
+            }
+
             self.teardown()
             self.onActiveChanged?(false)
             self.onFailed?(message)
@@ -848,12 +1362,25 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             self.isStartingTransition = false
             self.baselineCaptureWorkItem?.cancel()
             self.baselineCaptureWorkItem = nil
-            self.onActiveChanged?(false)
 
             if self.isStopping {
+                self.onActiveChanged?(false)
                 self.teardown()
                 return
             }
+
+            if self.orientationRestartPhase == .waitingForStop {
+                self.continueOrientationRestartAfterStop(for: pictureInPictureController)
+                return
+            }
+
+            if self.orientationRestartPhase == .restartingStart {
+                self.abortOrientationRestartGracefully()
+                return
+            }
+
+            self.onActiveChanged?(false)
+
             if self.isRestoring {
                 // 使用者點「返回 App」按鈕：保留 pipController 並把 pipVC 掛回視窗層級，切回其他 App 時系統會自動恢復浮窗。
                 self.isRestoring = false

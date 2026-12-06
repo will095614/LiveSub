@@ -102,7 +102,7 @@ private struct LayoutMetrics {
         let width = max(size.width, 160)
         let height = max(size.height, 80)
         let aspect = width / height
-        let isLandscapeBar = (aspect >= 2.5) || (width >= 420 && height <= 210)
+        let isLandscapeBar = (aspect >= 2.2) || (width >= 420 && height <= 210)
 
         self.horizontalPadding = Self.clamp(width * 0.045, min: 12, max: 22)
         self.verticalPadding = Self.clamp(height * 0.08, min: 10, max: 18)
