@@ -396,7 +396,7 @@ final class SpeechEngine: NSObject, SFSpeechRecognizerDelegate {
                           let dst = buffer.floatChannelData?[0] else { continue }
                     buffer.frameLength = AVAudioFrameCount(frameCount)
                     withExtendedLifetime(baseBuffer) {
-                        memcpy(dst, srcFloatPtr, frameCount * MemoryLayout<Float>.size)
+                        _ = memcpy(dst, srcFloatPtr, frameCount * MemoryLayout<Float>.size)
                     }
                     request.append(buffer)
                 } else {
