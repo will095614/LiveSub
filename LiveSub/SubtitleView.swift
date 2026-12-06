@@ -14,6 +14,7 @@ struct SubtitleView: View {
                 .font(.headline)
                 .foregroundStyle(.white)
                 .lineLimit(3)
+                .minimumScaleFactor(0.8)
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)

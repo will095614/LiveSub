@@ -6,7 +6,8 @@ enum KeychainStore {
     private static let service = "com.will095614.LiveSub"
     private static let account = "gemini-api-key"
 
-    static func save(_ value: String) {
+    @discardableResult
+    static func save(_ value: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -15,8 +16,8 @@ enum KeychainStore {
         SecItemDelete(query as CFDictionary)
         var add = query
         add[kSecValueData as String] = Data(value.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
     static func load() -> String? {
@@ -29,75 +30,195 @@ enum KeychainStore {
         ]
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+              let data = item as? Data,
+              let key = String(data: data, encoding: .utf8),
+              !key.isEmpty else { return nil }
+        return key
     }
 
-    static func delete() {
+    @discardableResult
+    static func delete() -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 
-enum GeminiError: Error {
-    case quotaExceeded
-    case http(Int)
+enum GeminiError: LocalizedError {
+    case quotaExceeded(retryAfter: TimeInterval?)
+    case invalidAPIKey(String?)
+    case invalidModel(String?)
+    case http(Int, String?)
     case badResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .quotaExceeded:
+            return "Gemini 免費額度已達上限"
+        case .invalidAPIKey(let detail):
+            return detail ?? "Gemini API key 無效或無權限"
+        case .invalidModel(let detail):
+            return detail ?? "Gemini 模型名稱無效"
+        case .http(let code, let detail):
+            return detail.map { "HTTP \(code)：\($0)" } ?? "HTTP \(code)"
+        case .badResponse:
+            return "Gemini 回應格式異常"
+        }
+    }
 }
 
 /// Gemini 批次翻譯：多句打包一次請求（省免費額度），帶前文當上下文，品質優先。
 struct GeminiTranslator {
-    var model: String = "gemini-3.5-flash-lite"
+    static let defaultModel = "gemini-3.5-flash-lite"
 
-    func translateBatch(sentences: [String], context: [String], sourceName: String, targetName: String, apiKey: String) async throws -> [String] {
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 20
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+
+    var model: String = GeminiTranslator.defaultModel
+
+    static func sanitizedModel(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("models/") {
+            cleaned.removeFirst("models/".count)
+        }
+        return cleaned.isEmpty ? defaultModel : cleaned
+    }
+
+    func translateBatch(
+        sentences: [String],
+        context: [String],
+        sourceName: String,
+        targetName: String,
+        apiKey: String
+    ) async throws -> [String] {
+        guard !sentences.isEmpty else { return [] }
+
         var prompt = "你是即時字幕翻譯。把下面編號的\(sourceName)句子逐句翻成\(targetName)，口語自然、保留語氣。只輸出譯文，每句一行，格式「編號. 譯文」，不要任何說明。\n"
         if !context.isEmpty {
-            prompt += "前文（僅供理解上下文，不要翻譯）：\n" + context.joined(separator: "\n") + "\n"
+            let cleanContext = context.map { $0.replacingOccurrences(of: "\n", with: " ") }
+            prompt += "前文（僅供理解上下文，不要翻譯）：\n" + cleanContext.joined(separator: "\n") + "\n"
         }
         prompt += "待翻譯：\n"
-        for (i, s) in sentences.enumerated() { prompt += "\(i + 1). \(s)\n" }
+        for (i, s) in sentences.enumerated() {
+            let singleLine = s.replacingOccurrences(of: "\n", with: " ")
+            prompt += "\(i + 1). \(singleLine)\n"
+        }
+
+        let cleanModel = Self.sanitizedModel(model)
+        guard let encodedModel = cleanModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):generateContent") else {
+            throw GeminiError.invalidModel("無法解析模型名稱：\(cleanModel)")
+        }
 
         let body: [String: Any] = [
             "contents": [["parts": [["text": prompt]]]],
             "generationConfig": ["temperature": 0.2],
         ]
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else {
-            throw GeminiError.badResponse
-        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        request.timeoutInterval = 20
+        request.timeoutInterval = 15
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw GeminiError.badResponse }
-        if http.statusCode == 429 { throw GeminiError.quotaExceeded }
-        guard http.statusCode == 200 else { throw GeminiError.http(http.statusCode) }
+
+        if http.statusCode == 429 {
+            let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
+            throw GeminiError.quotaExceeded(retryAfter: retryAfter)
+        }
+        if http.statusCode != 200 {
+            let detail = Self.extractErrorMessage(from: data)
+            switch http.statusCode {
+            case 401, 403:
+                throw GeminiError.invalidAPIKey(detail)
+            case 404:
+                throw GeminiError.invalidModel(detail)
+            case 400 where detail?.localizedCaseInsensitiveContains("api key") == true:
+                throw GeminiError.invalidAPIKey(detail)
+            default:
+                throw GeminiError.http(http.statusCode, detail)
+            }
+        }
 
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let candidates = json["candidates"] as? [[String: Any]],
               let content = candidates.first?["content"] as? [String: Any],
-              let parts = content["parts"] as? [[String: Any]] else { throw GeminiError.badResponse }
-        let text = parts.compactMap { $0["text"] as? String }.joined()
+              let parts = content["parts"] as? [[String: Any]] else {
+            throw GeminiError.badResponse
+        }
+
+        // 過濾思考模型可能附帶的 thought part，只保留正式輸出文字
+        let text = parts
+            .filter { ($0["thought"] as? Bool) != true }
+            .compactMap { $0["text"] as? String }
+            .joined()
         return Self.parseNumbered(text, expected: sentences.count)
+    }
+
+    private static func extractErrorMessage(from data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let error = json["error"] as? [String: Any],
+              let message = error["message"] as? String,
+              !message.isEmpty else { return nil }
+        return message
     }
 
     /// 解析「1. 譯文」逐行輸出；解析不到的行以空字串佔位，呼叫端再退回裝置端翻譯補上。
     static func parseNumbered(_ text: String, expected: Int) -> [String] {
+        guard expected > 0 else { return [] }
         var result = [String](repeating: "", count: expected)
-        for rawLine in text.split(separator: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard let dot = line.firstIndex(of: ".") ?? line.firstIndex(of: "、") else { continue }
-            let numPart = line[..<dot].trimmingCharacters(in: .whitespaces)
-            guard let n = Int(numPart), n >= 1, n <= expected else { continue }
-            result[n - 1] = line[line.index(after: dot)...].trimmingCharacters(in: .whitespaces)
+        let separators: Set<Character> = [".", "．", "、", ")", "）", ":", "："]
+        var nonEmptyLines: [String] = []
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            nonEmptyLines.append(trimmed)
+
+            // 允許模型偶爾加上粗體或括號前綴（例如 "**1.** 譯文"、"[1] 譯文"）
+            var idx = trimmed.startIndex
+            while idx < trimmed.endIndex && (trimmed[idx] == "*" || trimmed[idx] == "_" || trimmed[idx] == "[") {
+                idx = trimmed.index(after: idx)
+            }
+            let numStart = idx
+            while idx < trimmed.endIndex && trimmed[idx].isASCII && trimmed[idx].isNumber {
+                idx = trimmed.index(after: idx)
+            }
+            guard idx > numStart, let n = Int(trimmed[numStart..<idx]), n >= 1, n <= expected else {
+                continue
+            }
+            while idx < trimmed.endIndex && (trimmed[idx] == "]" || trimmed[idx] == "*" || trimmed[idx] == "_") {
+                idx = trimmed.index(after: idx)
+            }
+            guard idx < trimmed.endIndex, separators.contains(trimmed[idx]) else {
+                continue
+            }
+            idx = trimmed.index(after: idx)
+            while idx < trimmed.endIndex && (trimmed[idx] == "*" || trimmed[idx] == "_") {
+                idx = trimmed.index(after: idx)
+            }
+            let translated = trimmed[idx...].trimmingCharacters(in: .whitespaces)
+            if !translated.isEmpty {
+                result[n - 1] = translated
+            }
         }
+
+        // 單句批次時，若模型直接輸出譯文未加「1. 」，仍採用該行避免浪費請求
+        if expected == 1, result[0].isEmpty, nonEmptyLines.count == 1 {
+            result[0] = nonEmptyLines[0]
+        }
+
         return result
     }
 }
