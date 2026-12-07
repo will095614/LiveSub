@@ -68,12 +68,37 @@ targets:
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: Shared/LiveSub-Bridging-Header.h
+  LiveSubTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: LiveSubTests
+      - path: LiveSub/LanguageArbitrator.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.will095614.LiveSubTests
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   LiveSub:
     build:
       targets:
         LiveSub: all
+        LiveSubTests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - LiveSubTests
     archive:
       config: Release
+  LiveSubTests:
+    build:
+      targets:
+        LiveSubTests: [test]
+    test:
+      config: Debug
+      targets:
+        - LiveSubTests

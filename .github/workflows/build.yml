@@ -9,6 +9,23 @@ jobs:
         run: brew install xcodegen
       - name: Generate Xcode project
         run: xcodegen generate
+      - name: Run LanguageArbitrator unit tests
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for runtime, devs in sorted(data.items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          ')
+          echo "Selected iOS Simulator UDID: $SIM_ID"
+          xcodebuild test -project LiveSub.xcodeproj -scheme LiveSubTests \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-tests CODE_SIGNING_REQUIRED=NO
       - name: Build (unsigned)
         run: |
           xcodebuild -project LiveSub.xcodeproj -scheme LiveSub \
