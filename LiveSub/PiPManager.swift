@@ -438,6 +438,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate, AVPictur
         case background
         case enteringForeground
 
+        @MainActor
         static func current() -> AppForegroundPhase {
             switch UIApplication.shared.applicationState {
             case .active:
