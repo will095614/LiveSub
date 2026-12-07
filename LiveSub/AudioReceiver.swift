@@ -10,6 +10,8 @@ final class AudioReceiver {
     private static let readChunkBytes = 64 * 1024
     private static let compactThresholdBytes = 16 * 1024
     private static let maxListenerRetries = 5
+    private static let stopDrainTimeoutSeconds: TimeInterval = 0.40
+    private static let heartbeatIntervalSeconds: CFAbsoluteTime = 10.0
 
     private let queue = DispatchQueue(label: "com.will095614.LiveSub.AudioReceiver", qos: .userInitiated)
 
@@ -21,6 +23,9 @@ final class AudioReceiver {
     private var readOffset = 0
     private var listenerRetryCount = 0
     private var listenerRetryWorkItem: DispatchWorkItem?
+    private var framesReceivedCount: UInt64 = 0
+    private var bytesReceivedCount: UInt64 = 0
+    private var lastFrameHeartbeat: CFAbsoluteTime = 0
 
     private var onPCM: ((Data) -> Void)?
     private var onConnected: (() -> Void)?
@@ -33,7 +38,7 @@ final class AudioReceiver {
         listener?.newConnectionHandler = nil
         listener?.cancel()
         activeConnection?.stateUpdateHandler = nil
-        activeConnection?.cancel()
+        activeConnection?.forceCancel()
     }
 
     func start(
@@ -48,6 +53,9 @@ final class AudioReceiver {
         queue.sync {
             self.isRunning = true
             self.listenerRetryCount = 0
+            self.framesReceivedCount = 0
+            self.bytesReceivedCount = 0
+            self.lastFrameHeartbeat = 0
             self.onPCM = onPCM
             self.onConnected = onConnected
             self.onDisconnected = onDisconnected
@@ -84,32 +92,75 @@ final class AudioReceiver {
                 conn.stateUpdateHandler = nil
                 activeConnection = nil
                 if notifyBroadcastStop {
-                    // 送出 4-byte "STOP" 並以 finalMessage 送出乾淨 TCP FIN（避免立刻 cancel 造成 RST 遺失訊號），
-                    // 同時於極短逾時後強制關閉，不阻塞主 App 立即反映停止狀態。
-                    let cleanupWork = DispatchWorkItem {
-                        conn.forceCancel()
-                    }
-                    queue.asyncAfter(deadline: .now() + 0.10, execute: cleanupWork)
-                    conn.send(
-                        content: BroadcastIPC.socketStopCommand,
-                        contentContext: .finalMessage,
-                        isComplete: true,
-                        completion: .contentProcessed { _ in
-                            cleanupWork.cancel()
-                            conn.cancel()
-                        }
-                    )
+                    // 送出 4-byte "STOP" 並以 finalMessage 送出乾淨 TCP FIN，同時持續排空 Extension 端
+                    // 進行中的音訊資料直到對端收到 STOP 後關閉連線（或 0.40s 逾時），避免因未讀資料觸發
+                    // TCP RST 而將 "STOP" 抹除，亦不阻塞主 App 立即反映停止狀態。
+                    sendStopAndDrainOnQueue(conn)
                 } else {
                     conn.forceCancel()
                 }
             }
             receiveBuffer.removeAll(keepingCapacity: false)
             readOffset = 0
+            framesReceivedCount = 0
+            bytesReceivedCount = 0
+            lastFrameHeartbeat = 0
 
             onPCM = nil
             onConnected = nil
             onDisconnected = nil
             onError = nil
+        }
+    }
+
+    private final class StopDrainState {
+        var closed = false
+        var timeoutWork: DispatchWorkItem?
+    }
+
+    /// 送出 socket "STOP" + FIN，並丟棄對端在途音訊直到對端關閉或逾時，確保不發送 TCP RST。
+    private func sendStopAndDrainOnQueue(_ conn: NWConnection) {
+        let state = StopDrainState()
+        let cleanupWork = DispatchWorkItem {
+            guard !state.closed else { return }
+            state.closed = true
+            state.timeoutWork = nil
+            conn.forceCancel()
+        }
+        state.timeoutWork = cleanupWork
+        queue.asyncAfter(deadline: .now() + Self.stopDrainTimeoutSeconds, execute: cleanupWork)
+
+        AppLog.audio.info("Sending socket STOP command to BroadcastExtension")
+        conn.send(
+            content: BroadcastIPC.socketStopCommand,
+            contentContext: .finalMessage,
+            isComplete: true,
+            completion: .contentProcessed { error in
+                if let error {
+                    AppLog.audio.notice("Socket STOP send error: \(error.localizedDescription, privacy: .public)")
+                    Self.finishDrainingStoppedConnection(conn, state: state)
+                }
+            }
+        )
+        Self.drainStoppedConnection(conn, state: state)
+    }
+
+    private static func finishDrainingStoppedConnection(_ conn: NWConnection, state: StopDrainState) {
+        guard !state.closed else { return }
+        state.closed = true
+        state.timeoutWork?.cancel()
+        state.timeoutWork = nil
+        conn.cancel()
+    }
+
+    private static func drainStoppedConnection(_ conn: NWConnection, state: StopDrainState) {
+        guard !state.closed else { return }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: readChunkBytes) { data, _, isComplete, error in
+            if isComplete || error != nil || data == nil || data?.isEmpty == true {
+                finishDrainingStoppedConnection(conn, state: state)
+                return
+            }
+            drainStoppedConnection(conn, state: state)
         }
     }
 
@@ -199,23 +250,26 @@ final class AudioReceiver {
         // 若 Extension 重連，先靜默關掉舊連線避免兩個來源交錯送 PCM，也不觸發誤判的斷線通知
         if let oldConn = activeConnection {
             oldConn.stateUpdateHandler = nil
-            oldConn.cancel()
+            oldConn.forceCancel()
             activeConnection = nil
         }
 
         activeConnection = conn
         receiveBuffer.removeAll(keepingCapacity: true)
         readOffset = 0
+        framesReceivedCount = 0
+        bytesReceivedCount = 0
+        lastFrameHeartbeat = 0
 
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self, let conn else { return }
             switch state {
             case .ready:
                 guard self.activeConnection === conn else { return }
-                AppLog.audio.info("Broadcast socket connected")
+                AppLog.audio.info("Pipeline[audio]: broadcast socket connected")
                 self.onConnected?()
             case .failed(let error):
-                AppLog.audio.notice("Broadcast socket failed: \(error.localizedDescription, privacy: .public)")
+                AppLog.audio.notice("Pipeline[audio]: broadcast socket failed: \(error.localizedDescription, privacy: .public)")
                 self.closeConnectionOnQueue(conn, notifyDisconnect: true)
             case .cancelled:
                 self.closeConnectionOnQueue(conn, notifyDisconnect: true)
@@ -235,7 +289,7 @@ final class AudioReceiver {
         conn.stateUpdateHandler = nil
         conn.cancel()
         if notifyDisconnect {
-            AppLog.audio.info("Broadcast socket disconnected")
+            AppLog.audio.info("Pipeline[audio]: broadcast socket disconnected (totalFrames=\(self.framesReceivedCount), totalBytes=\(self.bytesReceivedCount))")
             onDisconnected?()
         }
     }
@@ -292,6 +346,18 @@ final class AudioReceiver {
             let payloadStart = readOffset + 4
             let payload = receiveBuffer.subdata(in: payloadStart..<frameEnd)
             readOffset = frameEnd
+
+            framesReceivedCount &+= 1
+            bytesReceivedCount &+= UInt64(payloadLength)
+            let now = CFAbsoluteTimeGetCurrent()
+            if framesReceivedCount == 1 {
+                lastFrameHeartbeat = now
+                AppLog.audio.info("Pipeline[audio]: first PCM frame received (bytes=\(payloadLength))")
+            } else if now - lastFrameHeartbeat >= Self.heartbeatIntervalSeconds {
+                lastFrameHeartbeat = now
+                AppLog.audio.info("Pipeline[audio]: audio frames flowing (frames=\(self.framesReceivedCount), totalBytes=\(self.bytesReceivedCount), lastBytes=\(payloadLength))")
+            }
+
             onPCM?(payload)
         }
 

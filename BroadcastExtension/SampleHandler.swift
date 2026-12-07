@@ -10,6 +10,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private static let initialReconnectDelay: TimeInterval = 0.30
     private static let maxReconnectDelay: TimeInterval = 3.0
     private static let maxInFlightSends = 8
+    private static let maxReusableFrameCount: AVAudioFrameCount = 96_000 // 上限 ~2 秒 @ 48kHz，防止異常大緩衝區常駐記憶體
+    private static let appGroupFlagCheckInterval: CFAbsoluteTime = 0.25
+    private static let audioLogHeartbeatInterval: CFAbsoluteTime = 10.0
+    private static let maxControlBufferBytes = 64
     private static let loopbackPort: NWEndpoint.Port = 8765
 
     private let logger = Logger(subsystem: "com.will095614.LiveSub.Broadcast", category: "SampleHandler")
@@ -23,12 +27,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var isReady = false
     private var inFlightSends = 0
     private var activeConnection: NWConnection?
+    private var broadcastStartTimestamp: TimeInterval = 0
     private var didRequestFinish = false
+    private var lastAppGroupFlagCheck: CFAbsoluteTime = 0
     private var stopObserver: BroadcastIPC.DarwinStopObserver?
+    private var sentAudioFrames: UInt64 = 0
+    private var droppedAudioFrames: UInt64 = 0
+    private var lastAudioHeartbeat: CFAbsoluteTime = 0
 
     // 僅在 networkQueue 上存取
     private var reconnectWorkItem: DispatchWorkItem?
     private var reconnectDelay: TimeInterval = SampleHandler.initialReconnectDelay
+    private var controlReceiveBuffer = Data()
 
     // 受 audioLock 保護（重用緩衝區與轉換器，避免每秒數十次堆積分配）
     private var converter: AVAudioConverter?
@@ -64,11 +74,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let previousObserver: BroadcastIPC.DarwinStopObserver? = stateLock.withLock {
             let prev = stopObserver
             stopObserver = observer
+            broadcastStartTimestamp = startTime
             didRequestFinish = false
+            lastAppGroupFlagCheck = 0
             isBroadcastActive = true
             isPaused = false
             isReady = false
             inFlightSends = 0
+            sentAudioFrames = 0
+            droppedAudioFrames = 0
+            lastAudioHeartbeat = 0
             return prev
         }
         previousObserver?.invalidate()
@@ -102,7 +117,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         networkQueue.async { [weak self] in
             guard let self else { return }
-            let needsConnect = self.stateLock.withLock { self.isBroadcastActive && self.activeConnection == nil }
+            let needsConnect = self.stateLock.withLock {
+                self.isBroadcastActive && !self.didRequestFinish && self.activeConnection == nil
+            }
             if needsConnect && self.reconnectWorkItem == nil {
                 self.reconnectDelay = Self.initialReconnectDelay
                 self.connectOnNetworkQueue()
@@ -118,6 +135,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
             isReady = false
             inFlightSends = 0
             didRequestFinish = false
+            broadcastStartTimestamp = 0
+            lastAppGroupFlagCheck = 0
             let conn = activeConnection
             activeConnection = nil
             let obs = stopObserver
@@ -131,6 +150,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         networkQueue.async { [weak self] in
             self?.reconnectWorkItem?.cancel()
             self?.reconnectWorkItem = nil
+            self?.controlReceiveBuffer.removeAll(keepingCapacity: false)
         }
 
         audioLock.withLock {
@@ -147,13 +167,31 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer,
                                       with sampleBufferType: RPSampleBufferType) {
+        // 備援通道：於所有 sample buffer（含視訊幀，靜音期間同樣生效）以 0.25s 節流檢查 App Group 停止旗標。
+        let now = CFAbsoluteTimeGetCurrent()
+        let flagCheckTarget: TimeInterval? = stateLock.withLock {
+            guard isBroadcastActive, !didRequestFinish else { return nil }
+            if now - lastAppGroupFlagCheck >= Self.appGroupFlagCheckInterval {
+                lastAppGroupFlagCheck = now
+                return broadcastStartTimestamp
+            }
+            return nil
+        }
+        if let startTimestamp = flagCheckTarget, BroadcastIPC.isStopRequested(since: startTimestamp) {
+            handleHostStopRequest(source: "appGroup")
+            return
+        }
+
         guard sampleBufferType == .audioApp else { return }
 
-        // 尚未連線、已收到停止訊號或傳送佇列已滿時直接丟棄，不輪詢也不堆積記憶體（避免超過 50MB 上限）
+        // 尚未連線、已收到停止訊號或傳送佇列已滿時直接丟棄，不堆積記憶體（避免超過 50MB 上限）
         let conn: NWConnection? = stateLock.withLock {
             guard isBroadcastActive, !didRequestFinish, !isPaused, isReady,
-                  inFlightSends < Self.maxInFlightSends,
                   let activeConnection else { return nil }
+            guard inFlightSends < Self.maxInFlightSends else {
+                droppedAudioFrames &+= 1
+                return nil
+            }
             inFlightSends += 1
             return activeConnection
         }
@@ -165,6 +203,26 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard let packet else {
             releaseSendSlot(for: conn)
             return
+        }
+
+        let logSnapshot: (isFirst: Bool, sent: UInt64, dropped: UInt64, packetBytes: Int)? = stateLock.withLock {
+            sentAudioFrames &+= 1
+            if sentAudioFrames == 1 {
+                lastAudioHeartbeat = now
+                return (true, sentAudioFrames, droppedAudioFrames, packet.count)
+            }
+            if now - lastAudioHeartbeat >= Self.audioLogHeartbeatInterval {
+                lastAudioHeartbeat = now
+                return (false, sentAudioFrames, droppedAudioFrames, packet.count)
+            }
+            return nil
+        }
+        if let snap = logSnapshot {
+            if snap.isFirst {
+                logger.info("Broadcast pipeline: first audio frame queued to host (bytes=\(snap.packetBytes))")
+            } else {
+                logger.info("Broadcast pipeline: audio frames flowing (sent=\(snap.sent), dropped=\(snap.dropped), lastBytes=\(snap.packetBytes))")
+            }
         }
 
         conn.send(content: packet, completion: .contentProcessed { [weak self, weak conn] error in
@@ -183,8 +241,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
 
-        let shouldConnect = stateLock.withLock { isBroadcastActive && !didRequestFinish }
+        let (shouldConnect, startTimestamp): (Bool, TimeInterval) = stateLock.withLock {
+            (isBroadcastActive && !didRequestFinish, broadcastStartTimestamp)
+        }
         guard shouldConnect else { return }
+        if BroadcastIPC.isStopRequested(since: startTimestamp) {
+            handleHostStopRequest(source: "appGroup-reconnect")
+            return
+        }
 
         let previousConn: NWConnection? = stateLock.withLock {
             let prev = activeConnection
@@ -195,6 +259,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         previousConn?.stateUpdateHandler = nil
         previousConn?.cancel()
+        controlReceiveBuffer.removeAll(keepingCapacity: true)
 
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
@@ -220,20 +285,40 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func startControlReceiveLoopOnNetworkQueue(_ conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { [weak self, weak conn] data, _, isComplete, error in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: Self.maxControlBufferBytes) { [weak self, weak conn] data, _, isComplete, error in
             guard let self, let conn else { return }
-            let isCurrent = self.stateLock.withLock {
-                self.activeConnection === conn && self.isBroadcastActive && !self.didRequestFinish
-            }
-            guard isCurrent else { return }
 
-            if let data, !data.isEmpty, data.range(of: BroadcastIPC.socketStopCommand) != nil {
-                self.handleHostStopRequest(source: "socket")
-                return
+            // 注意：即使先前 send 失敗已清空 activeConnection，只要廣播仍處於啟動狀態且未結束，
+            // 仍必須檢查剛抵達的 "STOP" 控制指令，避免 TCP 關閉競態丟棄停止訊號。
+            let (stillActive, isCurrentConn, startTimestamp): (Bool, Bool, TimeInterval) = self.stateLock.withLock {
+                (
+                    self.isBroadcastActive && !self.didRequestFinish,
+                    self.activeConnection === conn,
+                    self.broadcastStartTimestamp
+                )
             }
+            guard stillActive else { return }
+
+            if let data, !data.isEmpty {
+                self.controlReceiveBuffer.append(data)
+                if self.controlReceiveBuffer.count > Self.maxControlBufferBytes {
+                    self.controlReceiveBuffer.removeFirst(self.controlReceiveBuffer.count - Self.maxControlBufferBytes)
+                }
+                if self.controlReceiveBuffer.range(of: BroadcastIPC.socketStopCommand) != nil {
+                    self.controlReceiveBuffer.removeAll(keepingCapacity: false)
+                    self.handleHostStopRequest(source: "socket")
+                    return
+                }
+            }
+
             if error != nil || isComplete {
+                if BroadcastIPC.isStopRequested(since: startTimestamp) {
+                    self.handleHostStopRequest(source: "appGroup-eof")
+                }
                 return
             }
+
+            guard isCurrentConn else { return }
             self.startControlReceiveLoopOnNetworkQueue(conn)
         }
     }
@@ -260,7 +345,14 @@ final class SampleHandler: RPBroadcastSampleHandler {
         oldConn?.stateUpdateHandler = nil
         oldConn?.forceCancel()
 
-        // 立即呼叫 finishBroadcastWithError（無主執行緒等待、無 sleep／重試），保持原有結束文字不變。
+        oldObserver?.invalidate()
+        networkQueue.async { [weak self] in
+            self?.reconnectWorkItem?.cancel()
+            self?.reconnectWorkItem = nil
+            self?.controlReceiveBuffer.removeAll(keepingCapacity: false)
+        }
+
+        // 在主執行緒立刻呼叫 finishBroadcastWithError（零 sleep／零輪詢延遲），確保 ReplayKit 立即結束並保留既有文字。
         let stopError = NSError(
             domain: "com.will095614.LiveSub.Broadcast",
             code: 0,
@@ -269,12 +361,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 NSLocalizedFailureReasonErrorKey: "使用者已停止即時字幕翻譯",
             ]
         )
-        finishBroadcastWithError(stopError)
-
-        oldObserver?.invalidate()
-        networkQueue.async { [weak self] in
-            self?.reconnectWorkItem?.cancel()
-            self?.reconnectWorkItem = nil
+        if Thread.isMainThread {
+            finishBroadcastWithError(stopError)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.finishBroadcastWithError(stopError)
+            }
         }
     }
 
@@ -296,15 +388,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
             // Loopback 127.0.0.1 在主 App 未監聽時會進 .waiting(ECONNREFUSED) 且不會自動重試，
             // 必須取消並排程重連，同時釋放任何未送出的緩衝區。
             logger.notice("Connection unavailable (\(error.localizedDescription, privacy: .public)); scheduling reconnect")
-            stateLock.withLock {
+            let startTimestamp: TimeInterval = stateLock.withLock {
                 if activeConnection === conn {
                     isReady = false
                     inFlightSends = 0
                     activeConnection = nil
                 }
+                return broadcastStartTimestamp
             }
             conn.stateUpdateHandler = nil
             conn.cancel()
+            if BroadcastIPC.isStopRequested(since: startTimestamp) {
+                handleHostStopRequest(source: "appGroup-disconnect")
+                return
+            }
             scheduleReconnectOnNetworkQueue()
         case .cancelled:
             stateLock.withLock {
@@ -320,22 +417,33 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     private func handleSendFailureOnNetworkQueue(_ conn: NWConnection) {
-        let shouldReconnect: Bool = stateLock.withLock {
-            guard activeConnection === conn else { return false }
+        let (shouldReconnect, startTimestamp): (Bool, TimeInterval) = stateLock.withLock {
+            guard activeConnection === conn else { return (false, broadcastStartTimestamp) }
             isReady = false
             inFlightSends = 0
             activeConnection = nil
-            return isBroadcastActive && !didRequestFinish
+            return (isBroadcastActive && !didRequestFinish, broadcastStartTimestamp)
         }
         guard shouldReconnect else { return }
+        if BroadcastIPC.isStopRequested(since: startTimestamp) {
+            handleHostStopRequest(source: "appGroup-sendFail")
+            return
+        }
         conn.stateUpdateHandler = nil
-        conn.forceCancel()
+        // 使用優雅 cancel（而非 forceCancel），讓尚未被讀取的 "STOP" 控制封包仍有機會送達 receive 回呼。
+        conn.cancel()
         scheduleReconnectOnNetworkQueue()
     }
 
     private func scheduleReconnectOnNetworkQueue() {
-        let active = stateLock.withLock { isBroadcastActive && !didRequestFinish }
+        let (active, startTimestamp): (Bool, TimeInterval) = stateLock.withLock {
+            (isBroadcastActive && !didRequestFinish, broadcastStartTimestamp)
+        }
         guard active else { return }
+        if BroadcastIPC.isStopRequested(since: startTimestamp) {
+            handleHostStopRequest(source: "appGroup-retry")
+            return
+        }
 
         reconnectWorkItem?.cancel()
         let delay = reconnectDelay
@@ -372,8 +480,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
             nativeASBD.mFormatFlags &= ~kAudioFormatFlagIsBigEndian
         }
 
-        let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sb))
-        guard frameCount > 0 else { return nil }
+        let rawNumSamples = CMSampleBufferGetNumSamples(sb)
+        guard rawNumSamples > 0, rawNumSamples <= Int(Self.maxReusableFrameCount) else { return nil }
+        let frameCount = AVAudioFrameCount(rawNumSamples)
 
         // 先查詢 AudioBufferList 實際所需大小，正確支援多聲道 / non-interleaved 音訊
         var neededSize = 0
@@ -431,6 +540,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 converter = AVAudioConverter(from: created, to: targetFormat)
                 reusableSrcBuffer = nil
                 srcFormat = created
+                logger.info("Broadcast pipeline: audio format \(Int(nativeASBD.mSampleRate))Hz \(nativeASBD.mChannelsPerFrame)ch \(nativeASBD.mBitsPerChannel)bit bigEndian=\(isBigEndian)")
             }
 
             if converter == nil {
@@ -505,20 +615,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
             guard convertStatus != .error, error == nil, outBuffer.frameLength > 0,
                   let channelData = outBuffer.int16ChannelData else { return nil }
 
-            let pcmBytes = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
+            let sampleCount = Int(outBuffer.frameLength)
+            let pcmBytes = sampleCount * MemoryLayout<Int16>.size
             guard pcmBytes > 0 else { return nil }
 
-            var packet = Data(count: 4 + pcmBytes)
+            // 單次配置且不預先清零：直接寫入 4-byte big-endian 長度與 Int16 PCM 資料。
+            var packet = Data(capacity: 4 + pcmBytes)
             var lenBE = UInt32(pcmBytes).bigEndian
-            packet.withUnsafeMutableBytes { dstRaw in
-                guard let base = dstRaw.baseAddress else { return }
-                withUnsafeBytes(of: &lenBE) { headerBytes in
-                    if let headerBase = headerBytes.baseAddress {
-                        memcpy(base, headerBase, 4)
-                    }
-                }
-                memcpy(base.advanced(by: 4), channelData[0], pcmBytes)
+            withUnsafeBytes(of: &lenBE) { headerBytes in
+                packet.append(contentsOf: headerBytes)
             }
+            packet.append(UnsafeBufferPointer(start: channelData[0], count: sampleCount))
             return packet
         }
     }
