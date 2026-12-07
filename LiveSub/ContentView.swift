@@ -86,12 +86,9 @@ private struct DockedSubtitleBar: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                 DetectedLanguageBadge(translator: session.translator)
-                Spacer(minLength: 4)
-                Label("切出自動浮窗", systemImage: "pip")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                Spacer(minLength: 0)
             }
+            .frame(maxWidth: 460)
 
             ZStack {
                 SubtitleView(translator: session.translator)

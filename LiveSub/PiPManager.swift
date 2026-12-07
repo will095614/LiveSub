@@ -51,18 +51,43 @@ final class DockedPiPContainerView: UIView {
 /// PiP 浮窗管理（YouTube / Bilibili / Netflix 停駐式行為）：
 /// - 前景進行中：字幕停駐於主畫面底部，絕不彈出浮動 PiP
 /// - 切至背景：自動啟動固定舒適比例（400x180）的 PiP 浮窗
-/// - 返回前景：自動將 PiP 停駐回主畫面底部（含點 PiP 返回鍵或從多工切換回 App）
+/// - 返回前景：自動將 PiP 停駐回主畫面底部，並清除前一次背景的讓位／按 X 抑制狀態與重試排程；
+///   若控制器曾遭系統衝突讓位、按 X 關閉或陷入異常狀態，於前景重建全新 PiP 控制器以確保下次切出必能恢復
 /// - 點 PiP 關閉（X）：僅隱藏本次背景停留期間的 PiP，不停止廣播／辨識／翻譯；
 ///   直到下次「返回前景 → 再次切出背景」循環才會重新顯示 PiP
 /// - 系統 PiP 衝突（如 YouTube PiP 搶佔系統唯一 PiP 槽位）：優雅讓位並以退避節奏（3–5 秒）重試回收，
 ///   絕不快速搶佔或形成重啟迴圈；使用者按 X 時全面抑制重試。
 @MainActor
 final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
+    private enum AppForegroundPhase: String {
+        case foregroundActive
+        case resigningActive
+        case background
+        case enteringForeground
+
+        static func current() -> AppForegroundPhase {
+            switch UIApplication.shared.applicationState {
+            case .active:
+                return .foregroundActive
+            case .inactive:
+                return .resigningActive
+            case .background:
+                return .background
+            @unknown default:
+                return .foregroundActive
+            }
+        }
+    }
+
     /// 單一固定舒適比例（約 2.22:1），直向與橫向皆易讀，內容依寬度自適應（不再於旋轉時重啟 PiP）。
     static let preferredPiPSize = CGSize(width: 400, height: 180)
 
     private static let backgroundStartFallbackDelay: TimeInterval = 0.35
     private static let startConfirmationTimeout: TimeInterval = 1.40
+    private static let startingTransitionTimeout: TimeInterval = 3.00
+    private static let dockCompletionFallbackDelay: TimeInterval = 0.65
+    private static let controllerPossibleGracePeriod: TimeInterval = 0.80
+    private static let minBackgroundRebuildInterval: TimeInterval = 3.50
     private static let conflictBackoffSchedule: [TimeInterval] = [3.0, 4.0, 5.0]
 
     private var pipController: AVPictureInPictureController?
@@ -79,23 +104,37 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private var backgroundStartFallbackWorkItem: DispatchWorkItem?
     private var conflictRetryWorkItem: DispatchWorkItem?
     private var startConfirmationWorkItem: DispatchWorkItem?
+    private var startingTransitionTimeoutWorkItem: DispatchWorkItem?
+    private var postRebuildStartWorkItem: DispatchWorkItem?
+    private var dockFallbackWorkItem: DispatchWorkItem?
     private var stopFallbackWorkItem: DispatchWorkItem?
 
+    private var foregroundPhase: AppForegroundPhase = .foregroundActive
     private var isSessionActive = false
     private var isStoppingSession = false
     private var isStartingTransition = false
     private var isRestoring = false
     private var isDockingForForeground = false
-    /// 使用者在本次背景停留期間主動按 X 隱藏 PiP；下次回到前景時重設為 false。
-    private var isPausedForCurrentBackgroundStint = false
-    /// PiP 曾被使用者按 X 關閉後，回到前景主動刷新 contentSource 以確保下次切出背景能順利自動啟動。
-    private var needsContentSourceRefreshOnForeground = false
 
-    // 系統 PiP 衝突讓位與退避回收狀態
+    /// 使用者在本次背景停留期間主動按 X 隱藏 PiP；下次回到前景時重設為 false。
+    private var isSuppressedByUserX = false
+    /// 本次背景停留期間曾遭系統或他牌 App（如 YouTube）PiP 搶佔／讓位；下次回到前景或重新成功啟動時重設為 false。
+    private var isDisplacedBySystem = false
+    /// 目前控制器是否處於系統暫停狀態（isPictureInPictureSuspended）。
     private var isSuspendedBySystem = false
+
+    /// 曾遭系統衝突讓位、按 X 關閉、啟動失敗或異常停駐後，於前景重建全新 AVPictureInPictureController 以清除過期狀態。
+    private var needsControllerRebuildOnForeground = false
+    /// 背景啟動嘗試未確認或 isPictureInPicturePossible 卡在 false 時，下次背景重試前重建控制器。
+    private var needsControllerRebuildBeforeNextStart = false
+    /// 背景重建完成後等待 isPictureInPicturePossible 轉為 true 即刻觸發一次新鮮啟動。
+    private var pendingStartAfterRebuild = false
+
     private var lastSuspendedAt: Date = .distantPast
     private var lastAudioConflictAt: Date = .distantPast
     private var lastPiPStartedAt: Date = .distantPast
+    private var lastControllerCreatedAt: Date = .distantPast
+    private var lastBackgroundRebuildAt: Date = .distantPast
     private var lastObservedPossible = false
     private var conflictRetryAttempt = 0
 
@@ -108,12 +147,26 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         (pipController?.isPictureInPictureActive ?? false) && !isSuspendedBySystem
     }
 
+    private var isInForeground: Bool {
+        foregroundPhase == .foregroundActive
+            || foregroundPhase == .enteringForeground
+            || UIApplication.shared.applicationState == .active
+    }
+
+    private var isInBackground: Bool {
+        foregroundPhase == .background
+            || UIApplication.shared.applicationState == .background
+    }
+
     deinit {
         possibleObservation?.invalidate()
         suspendedObservation?.invalidate()
         backgroundStartFallbackWorkItem?.cancel()
         conflictRetryWorkItem?.cancel()
         startConfirmationWorkItem?.cancel()
+        startingTransitionTimeoutWorkItem?.cancel()
+        postRebuildStartWorkItem?.cancel()
+        dockFallbackWorkItem?.cancel()
         stopFallbackWorkItem?.cancel()
         let center = NotificationCenter.default
         for observer in lifecycleObservers {
@@ -132,28 +185,36 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
 
         do {
             try AudioSessionManager.activateForPiP()
+            AudioSessionManager.resumeBackgroundKeepalive()
         } catch {
             onFailed?("Audio Session 設定失敗：\(error.localizedDescription)")
             return
         }
 
+        foregroundPhase = AppForegroundPhase.current()
         isSessionActive = true
         isStoppingSession = false
         isStartingTransition = false
         isRestoring = false
         isDockingForForeground = false
-        isPausedForCurrentBackgroundStint = false
-        needsContentSourceRefreshOnForeground = false
+        isSuppressedByUserX = false
+        isDisplacedBySystem = false
         isSuspendedBySystem = false
+        needsControllerRebuildOnForeground = false
+        needsControllerRebuildBeforeNextStart = false
+        pendingStartAfterRebuild = false
         lastSuspendedAt = .distantPast
         lastAudioConflictAt = .distantPast
         lastPiPStartedAt = .distantPast
+        lastControllerCreatedAt = .distantPast
+        lastBackgroundRebuildAt = .distantPast
         conflictRetryAttempt = 0
         pendingContent = AnyView(content)
 
         addLifecycleObservers()
         onPausedForBackgroundStintChanged?(false)
         onActiveChanged?(false)
+        AppLog.pip.info("PiP state: session begun (phase=\(self.foregroundPhase.rawValue, privacy: .public))")
 
         if let sourceView = dockedSourceView,
            sourceView.window != nil,
@@ -181,25 +242,50 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
                 attachPiPViewController(pipVC, to: parentVC, in: view)
                 hostParentVC = parentVC
             }
-            if viewChanged && UIApplication.shared.applicationState == .active {
-                refreshContentSource(for: controller, sourceView: view, pipVC: pipVC)
+            if viewChanged && isInForeground {
+                rebuildController(reason: "source-view-changed")
             }
+        }
+    }
+
+    /// 系統媒體服務重置後重建 PiP 控制器。
+    func handleMediaServicesReset() {
+        guard isSessionActive, !isStoppingSession else { return }
+        AppLog.pip.notice("PiP state: rebuilding after media services reset (phase=\(self.foregroundPhase.rawValue, privacy: .public))")
+        isDisplacedBySystem = false
+        isSuspendedBySystem = false
+        needsControllerRebuildOnForeground = false
+        needsControllerRebuildBeforeNextStart = false
+        if isInBackground && !isSuppressedByUserX {
+            pendingStartAfterRebuild = true
+            rebuildController(reason: "media-services-reset")
+            let delay = (pipController?.isPictureInPicturePossible == true) ? 0.15 : 0.90
+            schedulePostRebuildStart(delay: delay, isConflictReclaim: false)
+        } else {
+            rebuildController(reason: "media-services-reset")
         }
     }
 
     /// 結束整個翻譯階段：立刻關閉 PiP 並釋放所有資源與監聽器。
     func stop() {
+        AppLog.pip.info("PiP state: stopping session (active=\(self.pipController?.isPictureInPictureActive ?? false))")
         isSessionActive = false
         isStoppingSession = true
         isStartingTransition = false
         isRestoring = false
         isDockingForForeground = false
-        isPausedForCurrentBackgroundStint = false
-        needsContentSourceRefreshOnForeground = false
+        isSuppressedByUserX = false
+        isDisplacedBySystem = false
         isSuspendedBySystem = false
+        needsControllerRebuildOnForeground = false
+        needsControllerRebuildBeforeNextStart = false
+        pendingStartAfterRebuild = false
         conflictRetryAttempt = 0
 
         cancelBackgroundTimers()
+        cancelStartingTransitionTimeout()
+        dockFallbackWorkItem?.cancel()
+        dockFallbackWorkItem = nil
         removeLifecycleObservers()
         possibleObservation?.invalidate()
         possibleObservation = nil
@@ -229,18 +315,19 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         dockedSourceView = nil
     }
 
-    // MARK: - Controller Setup & Hierarchy
+    // MARK: - Controller Setup, Rebuild & Hierarchy
 
-    private func setupControllerIfReady() {
-        guard isSessionActive, !isStoppingSession, pipController == nil else { return }
+    @discardableResult
+    private func setupControllerIfReady() -> Bool {
+        guard isSessionActive, !isStoppingSession, pipController == nil else { return false }
         guard let sourceView = dockedSourceView,
               sourceView.window != nil,
               !sourceView.bounds.isEmpty,
               let content = pendingContent else {
-            return
+            return false
         }
         guard let parentVC = findNearestViewController(for: sourceView) ?? activeWindowAndRootViewController()?.1 else {
-            return
+            return false
         }
 
         let pipVC = AVPictureInPictureVideoCallViewController()
@@ -271,42 +358,84 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             contentViewController: pipVC
         )
         let controller = AVPictureInPictureController(contentSource: source)
-        controller.canStartPictureInPictureAutomaticallyFromInline = !isPausedForCurrentBackgroundStint
+        controller.canStartPictureInPictureAutomaticallyFromInline = !isSuppressedByUserX
         controller.delegate = self
 
         self.hostParentVC = parentVC
         self.pipVC = pipVC
         self.hostController = host
         self.pipController = controller
+        self.lastControllerCreatedAt = Date()
+        self.needsControllerRebuildOnForeground = false
 
         observeControllerState(controller)
-        AppLog.pip.info("PiP controller prepared for docked source view (size=\(Int(Self.preferredPiPSize.width))x\(Int(Self.preferredPiPSize.height)))")
+        AppLog.pip.info("PiP state: controller prepared (possible=\(controller.isPictureInPicturePossible), autoInline=\(controller.canStartPictureInPictureAutomaticallyFromInline), phase=\(self.foregroundPhase.rawValue, privacy: .public))")
 
-        // 前景時絕不啟動浮窗；若建立當下已處於背景且使用者未按 X，才安排背景啟動。
-        if UIApplication.shared.applicationState == .background && !isPausedForCurrentBackgroundStint {
+        // 前景時絕不啟動浮窗；若建立當下已處於背景且使用者未按 X 且未由重建啟動流程接管，才安排背景啟動。
+        if isInBackground && !isInForeground && !isSuppressedByUserX && !pendingStartAfterRebuild {
             scheduleBackgroundStartFallback()
         }
+        return true
     }
 
-    private func refreshContentSource(
-        for controller: AVPictureInPictureController,
-        sourceView: UIView,
-        pipVC: AVPictureInPictureVideoCallViewController
-    ) {
-        guard !controller.isPictureInPictureActive, !isStartingTransition else { return }
-        pipVC.preferredContentSize = Self.preferredPiPSize
-        if !sourceView.bounds.isEmpty {
-            pipVC.view.frame = sourceView.bounds
-        }
-        pipVC.view.layoutIfNeeded()
-        CATransaction.flush()
+    /// 完整重建 AVPictureInPictureController 與 AVPictureInPictureVideoCallViewController，
+    /// 徹底清除系統衝突讓位或按 X 後殘留的異常狀態（例如 isPictureInPicturePossible 卡在 false 或代理失效）。
+    private func rebuildController(reason: String) {
+        guard isSessionActive, !isStoppingSession else { return }
+        AppLog.pip.info("PiP state: rebuilding controller (reason=\(reason, privacy: .public), phase=\(self.foregroundPhase.rawValue, privacy: .public))")
 
-        let refreshedSource = AVPictureInPictureController.ContentSource(
-            activeVideoCallSourceView: sourceView,
-            contentViewController: pipVC
-        )
-        controller.contentSource = refreshedSource
-        controller.canStartPictureInPictureAutomaticallyFromInline = !isPausedForCurrentBackgroundStint
+        possibleObservation?.invalidate()
+        possibleObservation = nil
+        suspendedObservation?.invalidate()
+        suspendedObservation = nil
+        dockFallbackWorkItem?.cancel()
+        dockFallbackWorkItem = nil
+        cancelStartingTransitionTimeout()
+        startConfirmationWorkItem?.cancel()
+        startConfirmationWorkItem = nil
+        postRebuildStartWorkItem?.cancel()
+        postRebuildStartWorkItem = nil
+
+        isStartingTransition = false
+        isRestoring = false
+        isDockingForForeground = false
+        isSuspendedBySystem = false
+
+        if let oldController = pipController {
+            oldController.canStartPictureInPictureAutomaticallyFromInline = false
+            oldController.delegate = nil
+            if oldController.isPictureInPictureActive {
+                oldController.stopPictureInPicture()
+            }
+            pipController = nil
+        }
+        if let host = hostController {
+            host.willMove(toParent: nil)
+            host.view.removeFromSuperview()
+            host.removeFromParent()
+            hostController = nil
+        }
+        if let oldPipVC = pipVC {
+            if oldPipVC.parent != nil {
+                oldPipVC.willMove(toParent: nil)
+                oldPipVC.view.removeFromSuperview()
+                oldPipVC.removeFromParent()
+            } else {
+                oldPipVC.view.removeFromSuperview()
+            }
+            pipVC = nil
+        }
+        hostParentVC = nil
+
+        try? AudioSessionManager.activateForPiP()
+        AudioSessionManager.resumeBackgroundKeepalive()
+
+        let created = setupControllerIfReady()
+        if !created {
+            // 若此刻 sourceView 尚未完成掛載，保留旗標待 attachDockedSourceView 或 didBecomeActive 補建。
+            needsControllerRebuildOnForeground = true
+            AppLog.pip.notice("PiP state: controller rebuild deferred (source view not ready yet)")
+        }
     }
 
     private func observeControllerState(_ controller: AVPictureInPictureController) {
@@ -338,39 +467,61 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         lastObservedPossible = possible
 
         guard isSessionActive, !isStoppingSession else { return }
+        if possible != previouslyPossible {
+            AppLog.pip.info("PiP state: possible changed \(previouslyPossible) -> \(possible) (phase=\(self.foregroundPhase.rawValue, privacy: .public), pendingRebuildStart=\(self.pendingStartAfterRebuild))")
+        }
 
-        // 若原本因衝突等待回收，且系統重新開放 isPictureInPicturePossible，待短暫緩衝後再溫和嘗試回收。
-        if possible && !previouslyPossible,
-           UIApplication.shared.applicationState == .background,
-           !isPausedForCurrentBackgroundStint,
-           !isStartingTransition,
-           !isSuspendedBySystem,
-           pipController?.isPictureInPictureActive != true,
-           conflictRetryWorkItem != nil {
-            scheduleConflictRetry(overrideDelay: 2.0)
+        guard possible,
+              isInBackground,
+              !isInForeground,
+              !isSuppressedByUserX,
+              !isStartingTransition,
+              !isSuspendedBySystem,
+              pipController?.isPictureInPictureActive != true else {
+            return
+        }
+
+        if pendingStartAfterRebuild {
+            pendingStartAfterRebuild = false
+            schedulePostRebuildStart(delay: 0.12, isConflictReclaim: isDisplacedBySystem)
+        } else if !previouslyPossible && conflictRetryWorkItem != nil {
+            scheduleConflictRetry(overrideDelay: 2.0, reason: "possible-recovered")
         }
     }
 
     private func handleSuspendedChanged(_ suspended: Bool) {
         guard isSessionActive, !isStoppingSession else { return }
+        let previouslySuspended = isSuspendedBySystem
         isSuspendedBySystem = suspended
 
         if suspended {
+            if isInForeground {
+                needsControllerRebuildOnForeground = true
+                AppLog.pip.info("PiP state: controller reported suspended while foreground; marked for rebuild")
+                return
+            }
             lastSuspendedAt = Date()
+            isDisplacedBySystem = true
+            needsControllerRebuildOnForeground = true
             // 系統因另一 App PiP（如 YouTube / FaceTime）暫停我方浮窗：優雅讓位，不搶佔、不停止。
             cancelBackgroundTimers()
             onActiveChanged?(false)
-            AppLog.pip.info("PiP suspended by system (another PiP active); yielding gracefully")
-        } else {
+            if !previouslySuspended {
+                AppLog.pip.info("PiP state: stopped-by-system/displaced (suspended=true, active=\(self.pipController?.isPictureInPictureActive ?? false), possible=\(self.pipController?.isPictureInPicturePossible ?? false)); yielding gracefully")
+            }
+        } else if previouslySuspended {
             let activeNow = (pipController?.isPictureInPictureActive ?? false)
-            if activeNow && UIApplication.shared.applicationState != .active {
+            if activeNow && !isInForeground {
+                isDisplacedBySystem = false
                 onActiveChanged?(true)
-                AppLog.pip.info("PiP resumed automatically after system suspension")
+                AppLog.pip.info("PiP state: resumed automatically after system suspension")
             } else if !activeNow
-                && UIApplication.shared.applicationState == .background
-                && !isPausedForCurrentBackgroundStint
+                && isInBackground
+                && !isInForeground
+                && !isSuppressedByUserX
                 && !isStartingTransition {
-                scheduleConflictRetry()
+                AppLog.pip.info("PiP state: system suspension ended while inactive; scheduling reclaim retry")
+                scheduleConflictRetry(reason: "suspension-ended")
             }
         }
     }
@@ -388,7 +539,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             queue: .main
         ) { [weak self] _ in
             Self.onMain {
-                self?.handleForegroundEntry(isActive: false)
+                self?.handleForegroundEntry(didBecomeActive: false)
             }
         }
 
@@ -398,7 +549,17 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             queue: .main
         ) { [weak self] _ in
             Self.onMain {
-                self?.handleForegroundEntry(isActive: true)
+                self?.handleForegroundEntry(didBecomeActive: true)
+            }
+        }
+
+        let willResignActive = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Self.onMain {
+                self?.handleWillResignActive()
             }
         }
 
@@ -443,6 +604,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         lifecycleObservers = [
             willEnterFg,
             didBecomeActive,
+            willResignActive,
             didEnterBg,
             audioInterruption,
             secondaryHint,
@@ -457,69 +619,155 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         lifecycleObservers.removeAll()
     }
 
-    private func handleForegroundEntry(isActive didBecomeActive: Bool) {
+    private func handleWillResignActive() {
+        guard isSessionActive, !isStoppingSession else { return }
+        foregroundPhase = .resigningActive
+        if !isSuppressedByUserX, let controller = pipController, !controller.isPictureInPictureActive {
+            controller.canStartPictureInPictureAutomaticallyFromInline = true
+        }
+    }
+
+    private func handleForegroundEntry(didBecomeActive: Bool) {
         guard isSessionActive, !isStoppingSession else { return }
 
+        foregroundPhase = didBecomeActive ? .foregroundActive : .enteringForeground
+
+        let clearedDisplaced = isDisplacedBySystem
+        let clearedSuspended = isSuspendedBySystem
+        let clearedSuppressedByX = isSuppressedByUserX
+        let cancelledRetries = (backgroundStartFallbackWorkItem != nil
+            || conflictRetryWorkItem != nil
+            || startConfirmationWorkItem != nil
+            || postRebuildStartWorkItem != nil)
+
+        // 返回前景時一律清除前一次背景的讓位、系統暫停、按 X 抑制狀態與所有背景重試計時器。
         cancelBackgroundTimers()
         conflictRetryAttempt = 0
+        isDisplacedBySystem = false
         isSuspendedBySystem = false
+        needsControllerRebuildBeforeNextStart = false
+        pendingStartAfterRebuild = false
 
-        // 返回前景結束前一次「按 X 隱藏」週期：下次切出背景時自動恢復 PiP。
-        if isPausedForCurrentBackgroundStint {
-            isPausedForCurrentBackgroundStint = false
-            needsContentSourceRefreshOnForeground = true
+        if isSuppressedByUserX {
+            isSuppressedByUserX = false
+            needsControllerRebuildOnForeground = true
             onPausedForBackgroundStintChanged?(false)
         }
+        if clearedDisplaced || clearedSuspended {
+            needsControllerRebuildOnForeground = true
+        }
+
+        // 先確保 AudioSession 與靜音保活於前景即處於作用中，再檢查或重建 PiP 控制器。
+        try? AudioSessionManager.activateForPiP()
+        AudioSessionManager.resumeBackgroundKeepalive()
+
+        AppLog.pip.info("PiP state: foreground entry (didBecomeActive=\(didBecomeActive), clearedDisplaced=\(clearedDisplaced), clearedSuspended=\(clearedSuspended), clearedX=\(clearedSuppressedByX), cancelledRetries=\(cancelledRetries), needsRebuild=\(self.needsControllerRebuildOnForeground))")
 
         guard let controller = pipController else {
             setupControllerIfReady()
             return
         }
 
-        // 不論使用者是點 PiP 返回鍵或從多工切換回 App，前景期間絕不可存在浮動 PiP：立即停駐回底部。
+        // 前景期間絕不可存在浮動 PiP：立即停駐回底部；若控制器原為系統暫停／讓位狀態則標記停駐後重建，並設逾時防卡死。
         if controller.isPictureInPictureActive || isStartingTransition {
+            if controller.isPictureInPictureSuspended || clearedDisplaced || clearedSuspended {
+                needsControllerRebuildOnForeground = true
+            }
             if !isRestoring {
                 isDockingForForeground = true
+                controller.canStartPictureInPictureAutomaticallyFromInline = false
                 controller.stopPictureInPicture()
-                AppLog.pip.info("Docking active PiP on foreground entry")
+                scheduleDockFallback()
+                AppLog.pip.info("PiP state: docking active PiP on foreground entry (active=\(controller.isPictureInPictureActive), suspended=\(controller.isPictureInPictureSuspended), starting=\(self.isStartingTransition))")
             }
+            return
+        }
+
+        dockFallbackWorkItem?.cancel()
+        dockFallbackWorkItem = nil
+        isDockingForForeground = false
+        isRestoring = false
+
+        let controllerAge = Date().timeIntervalSince(lastControllerCreatedAt)
+        let isStuckUnavailable = !controller.isPictureInPicturePossible && controllerAge >= Self.controllerPossibleGracePeriod
+        let isStuckSuspended = controller.isPictureInPictureSuspended
+
+        if needsControllerRebuildOnForeground || isStuckUnavailable || isStuckSuspended {
+            let reason = needsControllerRebuildOnForeground
+                ? "foreground-after-displace-or-x"
+                : (isStuckSuspended ? "foreground-stuck-suspended" : "foreground-possible-stuck-false")
+            rebuildController(reason: reason)
             return
         }
 
         ensureHierarchyAttached()
         controller.canStartPictureInPictureAutomaticallyFromInline = true
-
-        if didBecomeActive, needsContentSourceRefreshOnForeground,
-           let sourceView = dockedSourceView,
-           sourceView.window != nil,
-           let pipVC {
-            needsContentSourceRefreshOnForeground = false
-            refreshContentSource(for: controller, sourceView: sourceView, pipVC: pipVC)
-        }
     }
 
     private func handleDidEnterBackground() {
         guard isSessionActive, !isStoppingSession else { return }
 
+        foregroundPhase = .background
+        dockFallbackWorkItem?.cancel()
+        dockFallbackWorkItem = nil
         isDockingForForeground = false
 
         // 若使用者已在本次背景期間按 X，保持隱藏，絕不重試。
-        guard !isPausedForCurrentBackgroundStint else {
+        guard !isSuppressedByUserX else {
             cancelBackgroundTimers()
+            AppLog.pip.info("PiP state: background entry skipped (suppressed by user x)")
             return
         }
+
+        conflictRetryAttempt = 0
+        try? AudioSessionManager.activateForPiP()
+        AudioSessionManager.resumeBackgroundKeepalive()
+
+        AppLog.pip.info("PiP state: background entry (hasController=\(self.pipController != nil), active=\(self.pipController?.isPictureInPictureActive ?? false), possible=\(self.pipController?.isPictureInPicturePossible ?? false), suspended=\(self.pipController?.isPictureInPictureSuspended ?? false), starting=\(self.isStartingTransition), needsRebuild=\(self.needsControllerRebuildOnForeground || self.needsControllerRebuildBeforeNextStart))")
 
         guard let controller = pipController else {
-            setupControllerIfReady()
+            pendingStartAfterRebuild = true
+            if setupControllerIfReady() {
+                let delay = (pipController?.isPictureInPicturePossible == true) ? 0.15 : 0.90
+                schedulePostRebuildStart(delay: delay, isConflictReclaim: false)
+            }
             return
         }
 
-        if controller.isPictureInPictureActive || isStartingTransition || isSuspendedBySystem {
+        if controller.isPictureInPictureActive && !controller.isPictureInPictureSuspended && !isSuspendedBySystem {
+            AppLog.pip.info("PiP state: already visibly active on background entry")
             return
         }
 
+        if isStartingTransition {
+            if startingTransitionTimeoutWorkItem == nil {
+                scheduleStartingTransitionTimeout()
+            }
+            AppLog.pip.info("PiP state: start transition already in flight on background entry")
+            return
+        }
+
+        let controllerAge = Date().timeIntervalSince(lastControllerCreatedAt)
+        let controllerUnhealthy = needsControllerRebuildOnForeground
+            || needsControllerRebuildBeforeNextStart
+            || controller.isPictureInPictureSuspended
+            || isSuspendedBySystem
+            || (!controller.isPictureInPicturePossible && controllerAge >= Self.controllerPossibleGracePeriod)
+
+        if controllerUnhealthy {
+            lastBackgroundRebuildAt = Date()
+            needsControllerRebuildOnForeground = false
+            needsControllerRebuildBeforeNextStart = false
+            pendingStartAfterRebuild = true
+            rebuildController(reason: "background-entry-unhealthy")
+            let delay = (pipController?.isPictureInPicturePossible == true) ? 0.15 : 0.90
+            schedulePostRebuildStart(delay: delay, isConflictReclaim: false)
+            return
+        }
+
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
         // 系統的 canStartPictureInPictureAutomaticallyFromInline 通常已於切出瞬間觸發；
-        // 若未觸發（例如裝置關閉自動 PiP 或另一 App 正佔用槽位），短延遲後補發背景啟動／衝突退避回收。
+        // 若未觸發（例如裝置關閉自動 PiP、剛重建尚未自動觸發或另一 App 正佔用槽位），短延遲後補發全新背景啟動。
         scheduleBackgroundStartFallback()
     }
 
@@ -527,42 +775,66 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
 
     private func scheduleBackgroundStartFallback() {
         backgroundStartFallbackWorkItem?.cancel()
+        AppLog.pip.info("PiP state: retry scheduled in \(Self.backgroundStartFallbackDelay, format: .fixed(precision: 2))s (attempt=0, reason=background-start-fallback)")
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.backgroundStartFallbackWorkItem = nil
+            AppLog.pip.info("PiP state: retry fired (attempt=0, reason=background-start-fallback)")
             self.attemptBackgroundStart(isConflictReclaim: false)
         }
         backgroundStartFallbackWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundStartFallbackDelay, execute: item)
     }
 
-    private func scheduleConflictRetry(overrideDelay: TimeInterval? = nil) {
+    private func schedulePostRebuildStart(delay: TimeInterval, isConflictReclaim: Bool) {
+        postRebuildStartWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.postRebuildStartWorkItem = nil
+            self.pendingStartAfterRebuild = false
+            AppLog.pip.info("PiP state: retry fired (attempt=0, reason=post-rebuild-start)")
+            self.attemptBackgroundStart(isConflictReclaim: isConflictReclaim)
+        }
+        postRebuildStartWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func scheduleConflictRetry(overrideDelay: TimeInterval? = nil, reason: String = "conflict-backoff") {
         guard isSessionActive,
               !isStoppingSession,
-              !isPausedForCurrentBackgroundStint,
+              !isSuppressedByUserX,
               !isSuspendedBySystem,
-              UIApplication.shared.applicationState == .background else {
+              isInBackground,
+              !isInForeground else {
             cancelBackgroundTimers()
             return
         }
-        guard pipController?.isPictureInPictureActive != true, !isStartingTransition else {
+        if let controller = pipController,
+           controller.isPictureInPictureActive && !controller.isPictureInPictureSuspended {
+            return
+        }
+        guard !isStartingTransition else {
             return
         }
 
         conflictRetryWorkItem?.cancel()
         let delay: TimeInterval
+        let attemptNumber: Int
         if let overrideDelay {
             delay = overrideDelay
+            attemptNumber = conflictRetryAttempt
         } else {
             let idx = min(conflictRetryAttempt, Self.conflictBackoffSchedule.count - 1)
             delay = Self.conflictBackoffSchedule[idx]
+            attemptNumber = conflictRetryAttempt + 1
             conflictRetryAttempt = min(conflictRetryAttempt + 1, Self.conflictBackoffSchedule.count - 1)
         }
 
-        AppLog.pip.info("Scheduling PiP conflict reclaim retry in \(delay, format: .fixed(precision: 1))s")
+        AppLog.pip.info("PiP state: retry scheduled in \(delay, format: .fixed(precision: 1))s (attempt=\(attemptNumber), reason=\(reason, privacy: .public))")
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.conflictRetryWorkItem = nil
+            AppLog.pip.info("PiP state: retry fired (attempt=\(attemptNumber), reason=\(reason, privacy: .public))")
             self.attemptBackgroundStart(isConflictReclaim: true)
         }
         conflictRetryWorkItem = item
@@ -572,23 +844,61 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private func attemptBackgroundStart(isConflictReclaim: Bool) {
         guard isSessionActive,
               !isStoppingSession,
-              !isPausedForCurrentBackgroundStint,
-              !isSuspendedBySystem,
-              UIApplication.shared.applicationState == .background,
-              let controller = pipController else {
+              !isSuppressedByUserX,
+              isInBackground,
+              !isInForeground else {
             return
         }
-        guard !controller.isPictureInPictureActive, !isStartingTransition else { return }
+        if let controller = pipController,
+           controller.isPictureInPictureActive && !controller.isPictureInPictureSuspended && !isSuspendedBySystem {
+            return
+        }
+        guard !isStartingTransition else { return }
 
         try? AudioSessionManager.activateForPiP()
         AudioSessionManager.resumeBackgroundKeepalive()
 
-        guard controller.isPictureInPicturePossible else {
-            // 槽位尚未釋放：靜默退避等待下次檢查，不硬搶。
-            scheduleConflictRetry()
+        let now = Date()
+        let controllerAge = now.timeIntervalSince(lastControllerCreatedAt)
+        let canRebuildNow = now.timeIntervalSince(lastBackgroundRebuildAt) >= Self.minBackgroundRebuildInterval
+        let missingController = (pipController == nil)
+        let stuckUnavailable = (pipController?.isPictureInPicturePossible == false) && controllerAge >= Self.controllerPossibleGracePeriod
+        let stuckSuspended = (pipController?.isPictureInPictureSuspended == true) || isSuspendedBySystem
+        let explicitRebuildNeeded = needsControllerRebuildOnForeground || needsControllerRebuildBeforeNextStart
+
+        if missingController || (canRebuildNow && (stuckUnavailable || stuckSuspended || explicitRebuildNeeded)) {
+            let reason = missingController
+                ? "bg-missing-controller"
+                : (stuckSuspended ? "bg-stuck-suspended" : (stuckUnavailable ? "bg-possible-stuck-false" : "bg-explicit-recover"))
+            lastBackgroundRebuildAt = now
+            needsControllerRebuildOnForeground = false
+            needsControllerRebuildBeforeNextStart = false
+            pendingStartAfterRebuild = true
+            rebuildController(reason: reason)
+            if pipController?.isPictureInPicturePossible == true {
+                schedulePostRebuildStart(delay: 0.15, isConflictReclaim: isConflictReclaim)
+            } else {
+                // 等待新控制器透過 KVO 轉為 possible=true；若 0.9 秒內仍未就緒則回落至退避重試。
+                schedulePostRebuildStart(delay: 0.90, isConflictReclaim: true)
+            }
             return
         }
 
+        guard let controller = pipController else {
+            scheduleConflictRetry(reason: "controller-unavailable")
+            return
+        }
+
+        guard controller.isPictureInPicturePossible else {
+            if controllerAge >= Self.controllerPossibleGracePeriod {
+                needsControllerRebuildBeforeNextStart = true
+            }
+            AppLog.pip.info("PiP state: start deferred (possible=false, reclaim=\(isConflictReclaim))")
+            scheduleConflictRetry(reason: "possible-false")
+            return
+        }
+
+        pendingStartAfterRebuild = false
         ensureHierarchyAttached()
         if let pipVC {
             pipVC.preferredContentSize = Self.preferredPiPSize
@@ -596,8 +906,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             pipVC.view.alpha = 1
         }
         controller.canStartPictureInPictureAutomaticallyFromInline = true
+        AppLog.pip.info("PiP state: start attempt (reclaim=\(isConflictReclaim), possible=\(controller.isPictureInPicturePossible), active=\(controller.isPictureInPictureActive), suspended=\(controller.isPictureInPictureSuspended))")
         controller.startPictureInPicture()
-        AppLog.pip.info("Attempting background PiP start (reclaim=\(isConflictReclaim))")
 
         startConfirmationWorkItem?.cancel()
         let confirm = DispatchWorkItem { [weak self] in
@@ -605,18 +915,63 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             self.startConfirmationWorkItem = nil
             guard self.isSessionActive,
                   !self.isStoppingSession,
-                  !self.isPausedForCurrentBackgroundStint,
+                  !self.isSuppressedByUserX,
                   !self.isSuspendedBySystem,
-                  UIApplication.shared.applicationState == .background,
+                  self.isInBackground,
+                  !self.isInForeground,
                   self.pipController?.isPictureInPictureActive != true,
                   !self.isStartingTransition else {
                 return
             }
-            // 若本次啟動未成功取得 PiP 槽位（例如 YouTube PiP 仍佔用），改採退避節奏等待槽位釋放。
-            self.scheduleConflictRetry()
+            // 若本次啟動未成功取得 PiP 槽位（例如 YouTube PiP 仍佔用或舊控制器失效），標記重建並改採退避節奏重試。
+            self.needsControllerRebuildBeforeNextStart = true
+            AppLog.pip.notice("PiP state: start attempt unconfirmed after timeout; marking rebuild and scheduling retry")
+            self.scheduleConflictRetry(reason: "start-unconfirmed")
         }
         startConfirmationWorkItem = confirm
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.startConfirmationTimeout, execute: confirm)
+    }
+
+    private func scheduleDockFallback() {
+        dockFallbackWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.dockFallbackWorkItem = nil
+            guard self.isSessionActive, !self.isStoppingSession, self.isInForeground else { return }
+            let stillActiveOrStarting = (self.pipController?.isPictureInPictureActive ?? false)
+                || self.isStartingTransition
+                || self.isDockingForForeground
+            guard stillActiveOrStarting else { return }
+            AppLog.pip.notice("PiP state: docked fallback timeout; rebuilding wedged PiP controller")
+            self.rebuildController(reason: "dock-timeout")
+        }
+        dockFallbackWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.dockCompletionFallbackDelay, execute: item)
+    }
+
+    private func scheduleStartingTransitionTimeout() {
+        startingTransitionTimeoutWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.startingTransitionTimeoutWorkItem = nil
+            guard self.isSessionActive, !self.isStoppingSession, self.isStartingTransition else { return }
+            self.isStartingTransition = false
+            self.needsControllerRebuildOnForeground = true
+            self.needsControllerRebuildBeforeNextStart = true
+            AppLog.pip.notice("PiP state: starting transition timed out; resetting stuck transition")
+            if self.isInForeground {
+                self.rebuildController(reason: "starting-transition-timeout-fg")
+            } else if self.isInBackground && !self.isSuppressedByUserX {
+                self.scheduleConflictRetry(reason: "starting-transition-timeout")
+            }
+        }
+        startingTransitionTimeoutWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startingTransitionTimeout, execute: item)
+    }
+
+    private func cancelStartingTransitionTimeout() {
+        startingTransitionTimeoutWorkItem?.cancel()
+        startingTransitionTimeoutWorkItem = nil
     }
 
     private func cancelBackgroundTimers() {
@@ -626,6 +981,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         conflictRetryWorkItem = nil
         startConfirmationWorkItem?.cancel()
         startConfirmationWorkItem = nil
+        postRebuildStartWorkItem?.cancel()
+        postRebuildStartWorkItem = nil
     }
 
     // MARK: - View Hierarchy Helpers
@@ -718,13 +1075,19 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         isStartingTransition = false
         isRestoring = false
         isDockingForForeground = false
-        isPausedForCurrentBackgroundStint = false
-        needsContentSourceRefreshOnForeground = false
+        isSuppressedByUserX = false
+        isDisplacedBySystem = false
         isSuspendedBySystem = false
+        needsControllerRebuildOnForeground = false
+        needsControllerRebuildBeforeNextStart = false
+        pendingStartAfterRebuild = false
         conflictRetryAttempt = 0
         pendingContent = nil
 
         cancelBackgroundTimers()
+        cancelStartingTransitionTimeout()
+        dockFallbackWorkItem?.cancel()
+        dockFallbackWorkItem = nil
         stopFallbackWorkItem?.cancel()
         stopFallbackWorkItem = nil
         removeLifecycleObservers()
@@ -782,9 +1145,12 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         Self.onMain { [weak self] in
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
             self.isStartingTransition = true
+            self.pendingStartAfterRebuild = false
             self.cancelBackgroundTimers()
+            self.scheduleStartingTransitionTimeout()
             self.pipVC?.view.isHidden = false
             self.pipVC?.view.alpha = 1
+            AppLog.pip.info("PiP state: will start (phase=\(self.foregroundPhase.rawValue, privacy: .public))")
         }
     }
 
@@ -795,8 +1161,10 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         Self.onMain { [weak self] in
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
             self.isStartingTransition = false
+            self.cancelStartingTransitionTimeout()
             self.isRestoring = false
             self.isDockingForForeground = false
+            self.pendingStartAfterRebuild = false
             self.cancelBackgroundTimers()
 
             if self.isStoppingSession || !self.isSessionActive {
@@ -804,18 +1172,28 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
                 return
             }
 
-            // 前景作用中絕不允許存在浮動 PiP（防範快速切出又立刻切回的競態）。
-            if UIApplication.shared.applicationState == .active {
+            // 前景作用中或正在回到前景時絕不允許存在浮動 PiP（防範快速切出又立刻切回的競態）。
+            if self.isInForeground {
                 self.isDockingForForeground = true
                 pictureInPictureController.stopPictureInPicture()
-                AppLog.pip.info("PiP started after foreground return; docking immediately")
+                self.scheduleDockFallback()
+                AppLog.pip.info("PiP state: started while foreground; docking immediately")
                 return
             }
 
             self.lastPiPStartedAt = Date()
-            self.isSuspendedBySystem = pictureInPictureController.isPictureInPictureSuspended
-            self.onActiveChanged?(!self.isSuspendedBySystem)
-            AppLog.pip.info("PiP started in background")
+            let suspendedNow = pictureInPictureController.isPictureInPictureSuspended
+            self.isSuspendedBySystem = suspendedNow
+            if suspendedNow {
+                self.isDisplacedBySystem = true
+                self.needsControllerRebuildOnForeground = true
+            } else {
+                self.isDisplacedBySystem = false
+                self.needsControllerRebuildBeforeNextStart = false
+                self.conflictRetryAttempt = 0
+            }
+            self.onActiveChanged?(!suspendedNow)
+            AppLog.pip.info("PiP state: started in background (suspended=\(suspendedNow))")
         }
     }
 
@@ -829,17 +1207,20 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         Self.onMain { [weak self] in
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
             self.isStartingTransition = false
+            self.cancelStartingTransitionTimeout()
             self.startConfirmationWorkItem?.cancel()
             self.startConfirmationWorkItem = nil
 
             guard self.isSessionActive, !self.isStoppingSession else { return }
 
-            AppLog.pip.notice("PiP start deferred/failed: \(message, privacy: .public)")
+            self.needsControllerRebuildOnForeground = true
+            self.needsControllerRebuildBeforeNextStart = true
+            AppLog.pip.notice("PiP state: start failed: \(message, privacy: .public)")
             self.onActiveChanged?(false)
 
             // 若在背景且使用者並未按 X（例如另一 App 正佔用系統 PiP 槽位），優雅讓位並退避重試回收，絕不終止翻譯階段。
-            if UIApplication.shared.applicationState == .background && !self.isPausedForCurrentBackgroundStint {
-                self.scheduleConflictRetry()
+            if self.isInBackground && !self.isInForeground && !self.isSuppressedByUserX {
+                self.scheduleConflictRetry(reason: "start-failed")
             }
         }
     }
@@ -852,10 +1233,13 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         Self.onMain { [weak self] in
             if let self, self.pipController.map(ObjectIdentifier.init) == controllerID {
                 self.isRestoring = true
-                self.isPausedForCurrentBackgroundStint = false
+                self.isSuppressedByUserX = false
+                self.isDisplacedBySystem = false
+                self.isSuspendedBySystem = false
                 self.conflictRetryAttempt = 0
                 self.cancelBackgroundTimers()
                 self.onPausedForBackgroundStintChanged?(false)
+                AppLog.pip.info("PiP state: restore requested; docking to foreground")
             }
             completionHandler(true)
         }
@@ -868,8 +1252,11 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         Self.onMain { [weak self] in
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
             self.isStartingTransition = false
+            self.cancelStartingTransitionTimeout()
             self.startConfirmationWorkItem?.cancel()
             self.startConfirmationWorkItem = nil
+            self.dockFallbackWorkItem?.cancel()
+            self.dockFallbackWorkItem = nil
 
             if self.isStoppingSession || !self.isSessionActive {
                 self.onActiveChanged?(false)
@@ -880,30 +1267,45 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             self.onActiveChanged?(false)
             self.ensureHierarchyAttached()
 
-            let isForegroundNow = (UIApplication.shared.applicationState == .active)
-            if self.isRestoring || self.isDockingForForeground || isForegroundNow {
+            let isForegroundDock = self.isRestoring
+                || self.isDockingForForeground
+                || self.isInForeground
+            if isForegroundDock {
+                let shouldRebuild = self.needsControllerRebuildOnForeground
+                    || self.isDisplacedBySystem
+                    || self.isSuspendedBySystem
+                    || pictureInPictureController.isPictureInPictureSuspended
+                    || !pictureInPictureController.isPictureInPicturePossible
                 self.isRestoring = false
                 self.isDockingForForeground = false
-                self.isPausedForCurrentBackgroundStint = false
+                self.isSuppressedByUserX = false
+                self.isDisplacedBySystem = false
                 self.isSuspendedBySystem = false
                 self.conflictRetryAttempt = 0
                 self.cancelBackgroundTimers()
                 self.onPausedForBackgroundStintChanged?(false)
                 pictureInPictureController.canStartPictureInPictureAutomaticallyFromInline = true
-                if isForegroundNow, self.needsContentSourceRefreshOnForeground,
-                   let sourceView = self.dockedSourceView,
-                   sourceView.window != nil,
-                   let pipVC = self.pipVC {
-                    self.needsContentSourceRefreshOnForeground = false
-                    self.refreshContentSource(for: pictureInPictureController, sourceView: sourceView, pipVC: pipVC)
+                AppLog.pip.info("PiP state: docked to foreground bottom bar (rebuildAfterDock=\(shouldRebuild))")
+                if shouldRebuild {
+                    // 保留重建旗標並於下一個 Main Queue 回合重建，避免在 AVKit delegate 回呼堆疊內同步釋放原控制器。
+                    self.needsControllerRebuildOnForeground = true
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self,
+                              self.isSessionActive,
+                              !self.isStoppingSession,
+                              self.needsControllerRebuildOnForeground,
+                              self.pipController?.isPictureInPictureActive != true,
+                              !self.isStartingTransition else { return }
+                        self.rebuildController(reason: "dock-completed-refresh")
+                    }
                 }
-                AppLog.pip.info("PiP stopped and docked to foreground bottom bar")
                 return
             }
 
             // 背景下被停止且未經過 restoreUserInterface：區分「系統／他牌 PiP 衝突讓位」與「使用者主動按 X 隱藏」。
             let now = Date()
             let wasRecentlySuspended = self.isSuspendedBySystem
+                || self.isDisplacedBySystem
                 || pictureInPictureController.isPictureInPictureSuspended
                 || now.timeIntervalSince(self.lastSuspendedAt) < 5.0
             let hadRecentAudioConflict = now.timeIntervalSince(self.lastAudioConflictAt) < 2.5
@@ -915,7 +1317,10 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
                 || stoppedImmediatelyAfterStart
 
             if isSystemDisplacement {
-                // 另一 App PiP（如 YouTube）搶佔系統唯一 PiP 槽位：優雅讓位並以退避節奏重試回收。
+                // 另一 App PiP（如 YouTube）搶佔系統唯一 PiP 槽位：優雅讓位並以退避節奏重試回收，同時標記下次前景重建控制器。
+                self.isDisplacedBySystem = true
+                self.needsControllerRebuildOnForeground = true
+                self.needsControllerRebuildBeforeNextStart = true
                 if stoppedImmediatelyAfterStart {
                     // 剛啟動隨即被擠掉：直接拉高退避至上限 5 秒，絕不互搶。
                     self.conflictRetryAttempt = Self.conflictBackoffSchedule.count - 1
@@ -923,20 +1328,21 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
                     self.conflictRetryAttempt = 0
                 }
                 self.isSuspendedBySystem = false
-                AppLog.pip.info("PiP displaced by system/another app; yielding with backoff reclaim")
-                self.scheduleConflictRetry()
+                AppLog.pip.info("PiP state: stopped-by-system/displaced (wasSuspended=\(wasRecentlySuspended), audioConflict=\(hadRecentAudioConflict), unavailable=\(pipBecameUnavailable), immediate=\(stoppedImmediatelyAfterStart)); yielding with backoff reclaim")
+                self.scheduleConflictRetry(reason: "displaced")
                 return
             }
 
             // 使用者主動按 PiP 上的 X：僅隱藏本次背景停留期間的浮窗，音訊擷取／辨識／翻譯持續執行，
             // 並全面抑制背景重試，直到下次「返回前景 → 再次切出背景」才恢復。
-            self.isPausedForCurrentBackgroundStint = true
-            self.needsContentSourceRefreshOnForeground = true
+            self.isSuppressedByUserX = true
+            self.isDisplacedBySystem = false
+            self.needsControllerRebuildOnForeground = true
             self.conflictRetryAttempt = 0
             self.cancelBackgroundTimers()
             pictureInPictureController.canStartPictureInPictureAutomaticallyFromInline = false
             self.onPausedForBackgroundStintChanged?(true)
-            AppLog.pip.info("PiP closed by user (x); paused for current background stint while capture/translation continue")
+            AppLog.pip.info("PiP state: x pressed by user; suppressed until next foreground->background cycle")
         }
     }
 }

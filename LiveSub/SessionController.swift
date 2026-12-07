@@ -405,9 +405,11 @@ final class SessionController: ObservableObject {
                 guard let self, self.isRunning else { return }
                 self.isInterrupted = false
                 try? AudioSessionManager.activateForPiP()
-                AudioSessionManager.startBackgroundKeepalive()
+                AudioSessionManager.restartBackgroundKeepalive()
                 self.receiver.ensureListening()
                 self.speech?.resetAfterMediaServicesReset()
+                self.pipManager.handleMediaServicesReset()
+                AppLog.session.info("Recovered audio, speech, and PiP after media services reset")
             }
         }
 
@@ -418,9 +420,20 @@ final class SessionController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning else { return }
-                if !self.isInterrupted {
-                    try? AudioSessionManager.activateForPiP()
+                do {
+                    try AudioSessionManager.activateForPiP()
                     AudioSessionManager.resumeBackgroundKeepalive()
+                    if self.isInterrupted {
+                        // iOS 不保證每次 .began 中斷皆會配對 .ended；回到前景成功重啟 AudioSession 時即主動恢復。
+                        self.isInterrupted = false
+                        self.speech?.resumeAfterInterruption()
+                        self.statusText = self.broadcastConnected
+                            ? "廣播已連接，辨識中…"
+                            : "廣播已中斷，等待重新連接…"
+                        AppLog.session.info("Cleared stale audio interruption on foreground return")
+                    }
+                } catch {
+                    AppLog.session.notice("Foreground AudioSession reactivation failed: \(error.localizedDescription, privacy: .public)")
                 }
                 self.receiver.ensureListening()
             }

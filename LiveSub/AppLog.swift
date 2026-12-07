@@ -54,11 +54,19 @@ enum AudioSessionManager {
     static func resumeBackgroundKeepalive() {
         if let player = keepalivePlayer {
             if !player.isPlaying {
-                player.play()
+                if !player.play() {
+                    keepalivePlayer = nil
+                    startBackgroundKeepalive()
+                }
             }
         } else {
             startBackgroundKeepalive()
         }
+    }
+
+    static func restartBackgroundKeepalive() {
+        stopBackgroundKeepalive()
+        startBackgroundKeepalive()
     }
 
     static func stopBackgroundKeepalive() {

@@ -84,17 +84,23 @@ final class AudioReceiver {
                 conn.stateUpdateHandler = nil
                 activeConnection = nil
                 if notifyBroadcastStop {
-                    // 先送出 4-byte "STOP" 控制指令給 Broadcast Extension，再於送達或短暫逾時後關閉連線。
+                    // 送出 4-byte "STOP" 並以 finalMessage 送出乾淨 TCP FIN（避免立刻 cancel 造成 RST 遺失訊號），
+                    // 同時於極短逾時後強制關閉，不阻塞主 App 立即反映停止狀態。
                     let cleanupWork = DispatchWorkItem {
-                        conn.cancel()
+                        conn.forceCancel()
                     }
-                    queue.asyncAfter(deadline: .now() + 0.25, execute: cleanupWork)
-                    conn.send(content: BroadcastIPC.socketStopCommand, completion: .contentProcessed { _ in
-                        cleanupWork.cancel()
-                        conn.cancel()
-                    })
+                    queue.asyncAfter(deadline: .now() + 0.10, execute: cleanupWork)
+                    conn.send(
+                        content: BroadcastIPC.socketStopCommand,
+                        contentContext: .finalMessage,
+                        isComplete: true,
+                        completion: .contentProcessed { _ in
+                            cleanupWork.cancel()
+                            conn.cancel()
+                        }
+                    )
                 } else {
-                    conn.cancel()
+                    conn.forceCancel()
                 }
             }
             receiveBuffer.removeAll(keepingCapacity: false)

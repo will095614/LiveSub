@@ -23,9 +23,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var isReady = false
     private var inFlightSends = 0
     private var activeConnection: NWConnection?
-    private var broadcastStartTimestamp: TimeInterval = 0
     private var didRequestFinish = false
-    private var lastAppGroupFlagCheck: CFAbsoluteTime = 0
     private var stopObserver: BroadcastIPC.DarwinStopObserver?
 
     // 僅在 networkQueue 上存取
@@ -52,7 +50,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         stopObserver?.invalidate()
         stopObserver = nil
         activeConnection?.stateUpdateHandler = nil
-        activeConnection?.cancel()
+        activeConnection?.forceCancel()
         reconnectWorkItem?.cancel()
         reusableABLMemory?.deallocate()
     }
@@ -66,9 +64,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let previousObserver: BroadcastIPC.DarwinStopObserver? = stateLock.withLock {
             let prev = stopObserver
             stopObserver = observer
-            broadcastStartTimestamp = startTime
             didRequestFinish = false
-            lastAppGroupFlagCheck = 0
             isBroadcastActive = true
             isPaused = false
             isReady = false
@@ -130,7 +126,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         oldObserver?.invalidate()
         oldConn?.stateUpdateHandler = nil
-        oldConn?.cancel()
+        oldConn?.forceCancel()
 
         networkQueue.async { [weak self] in
             self?.reconnectWorkItem?.cancel()
@@ -151,26 +147,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer,
                                       with sampleBufferType: RPSampleBufferType) {
-        // 定期檢查 App Group 停止旗標（每 ~0.4 秒一次，避免在音訊回呼高頻存取 UserDefaults）
-        let flagCheckTarget: TimeInterval? = stateLock.withLock {
-            guard isBroadcastActive, !didRequestFinish else { return nil }
-            let now = CFAbsoluteTimeGetCurrent()
-            if now - lastAppGroupFlagCheck >= 0.40 {
-                lastAppGroupFlagCheck = now
-                return broadcastStartTimestamp
-            }
-            return nil
-        }
-        if let startTimestamp = flagCheckTarget, BroadcastIPC.isStopRequested(since: startTimestamp) {
-            handleHostStopRequest(source: "appGroup")
-            return
-        }
-
         guard sampleBufferType == .audioApp else { return }
 
-        // 尚未連線或傳送佇列已滿時直接丟棄，不轉換也不堆積記憶體（避免超過 50MB 上限）
+        // 尚未連線、已收到停止訊號或傳送佇列已滿時直接丟棄，不輪詢也不堆積記憶體（避免超過 50MB 上限）
         let conn: NWConnection? = stateLock.withLock {
-            guard isBroadcastActive, !isPaused, isReady,
+            guard isBroadcastActive, !didRequestFinish, !isPaused, isReady,
                   inFlightSends < Self.maxInFlightSends,
                   let activeConnection else { return nil }
             inFlightSends += 1
@@ -202,7 +183,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
 
-        let shouldConnect = stateLock.withLock { isBroadcastActive }
+        let shouldConnect = stateLock.withLock { isBroadcastActive && !didRequestFinish }
         guard shouldConnect else { return }
 
         let previousConn: NWConnection? = stateLock.withLock {
@@ -241,7 +222,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func startControlReceiveLoopOnNetworkQueue(_ conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { [weak self, weak conn] data, _, isComplete, error in
             guard let self, let conn else { return }
-            let isCurrent = self.stateLock.withLock { self.activeConnection === conn && self.isBroadcastActive }
+            let isCurrent = self.stateLock.withLock {
+                self.activeConnection === conn && self.isBroadcastActive && !self.didRequestFinish
+            }
             guard isCurrent else { return }
 
             if let data, !data.isEmpty, data.range(of: BroadcastIPC.socketStopCommand) != nil {
@@ -271,16 +254,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         guard shouldFinish else { return }
 
-        logger.info("Host requested broadcast stop (source=\(source, privacy: .public))")
-        oldObserver?.invalidate()
+        logger.info("Host requested broadcast stop (source=\(source, privacy: .public)); finishing immediately")
+
+        // 立刻強制關閉 socket，不等待 TCP 優雅結束或進行中音訊封包。
         oldConn?.stateUpdateHandler = nil
-        oldConn?.cancel()
+        oldConn?.forceCancel()
 
-        networkQueue.async { [weak self] in
-            self?.reconnectWorkItem?.cancel()
-            self?.reconnectWorkItem = nil
-        }
-
+        // 立即呼叫 finishBroadcastWithError（無主執行緒等待、無 sleep／重試），保持原有結束文字不變。
         let stopError = NSError(
             domain: "com.will095614.LiveSub.Broadcast",
             code: 0,
@@ -289,8 +269,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 NSLocalizedFailureReasonErrorKey: "使用者已停止即時字幕翻譯",
             ]
         )
-        DispatchQueue.main.async { [weak self] in
-            self?.finishBroadcastWithError(stopError)
+        finishBroadcastWithError(stopError)
+
+        oldObserver?.invalidate()
+        networkQueue.async { [weak self] in
+            self?.reconnectWorkItem?.cancel()
+            self?.reconnectWorkItem = nil
         }
     }
 
@@ -341,16 +325,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
             isReady = false
             inFlightSends = 0
             activeConnection = nil
-            return isBroadcastActive
+            return isBroadcastActive && !didRequestFinish
         }
         guard shouldReconnect else { return }
         conn.stateUpdateHandler = nil
-        conn.cancel()
+        conn.forceCancel()
         scheduleReconnectOnNetworkQueue()
     }
 
     private func scheduleReconnectOnNetworkQueue() {
-        let active = stateLock.withLock { isBroadcastActive }
+        let active = stateLock.withLock { isBroadcastActive && !didRequestFinish }
         guard active else { return }
 
         reconnectWorkItem?.cancel()
