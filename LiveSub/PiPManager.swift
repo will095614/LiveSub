@@ -1,15 +1,19 @@
 import AVFoundation
 import AVKit
+import Combine
+import CoreGraphics
+import CoreMedia
+import CoreVideo
 import QuartzCore
-import SwiftUI
 import UIKit
 
-/// 底部停駐字幕區的真實 UIView 容器，同時作為 `AVPictureInPictureController` 的 `activeVideoCallSourceView`。
-/// 當視圖進入視窗且取得非零尺寸時通知 `PiPManager` 綁定；退至背景時系統會從此停駐區域平滑彈出 PiP 浮窗，
+/// 底部停駐字幕區的真實 UIView 容器，承載 `AVSampleBufferDisplayLayer` 作為系統 PiP 來源。
+/// 退至背景時系統會從此停駐區域平滑彈出 PiP 浮窗（含原生系統關閉 × 與返回 App 控制），
 /// 返回前景時再平滑停駐回此區域。
 final class DockedPiPContainerView: UIView {
-    var onLayoutReady: ((UIView) -> Void)?
+    var onLayoutReady: ((DockedPiPContainerView) -> Void)?
 
+    private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var lastReportedBounds: CGRect = .zero
     private weak var lastReportedWindow: UIWindow?
 
@@ -26,6 +30,32 @@ final class DockedPiPContainerView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func attachDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
+        if let existing = displayLayer, existing !== layer {
+            existing.removeFromSuperlayer()
+        }
+        displayLayer = layer
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if layer.superlayer !== self.layer {
+            layer.removeFromSuperlayer()
+            self.layer.addSublayer(layer)
+        }
+        if !bounds.isEmpty {
+            layer.frame = bounds
+        }
+        CATransaction.commit()
+    }
+
+    func detachDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
+        if displayLayer === layer {
+            displayLayer = nil
+        }
+        if layer.superlayer === self.layer {
+            layer.removeFromSuperlayer()
+        }
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         reportIfReady()
@@ -33,6 +63,12 @@ final class DockedPiPContainerView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if let displayLayer, !bounds.isEmpty {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            displayLayer.frame = bounds
+            CATransaction.commit()
+        }
         reportIfReady()
     }
 
@@ -48,17 +84,354 @@ final class DockedPiPContainerView: UIView {
     }
 }
 
-/// PiP 浮窗管理（YouTube / Bilibili / Netflix 停駐式行為）：
+// MARK: - Subtitle CoreGraphics -> IOSurface CVPixelBuffer -> CMSampleBuffer Renderer
+
+/// 字幕影格快照：僅於實際文字或顯示模式變更時才重繪 CoreGraphics，其餘心跳直接重用不可變 CVPixelBuffer。
+private struct SubtitleFrameSnapshot: Equatable {
+    let displayMode: SubtitleDisplayMode
+    let finalizedOriginal: String
+    let provisionalOriginal: String
+    let finalizedTranslation: String
+    let provisionalTranslation: String
+
+    @MainActor
+    init(translator: Translator) {
+        self.displayMode = translator.displayMode
+        self.finalizedOriginal = translator.displayFinalizedOriginal
+        self.provisionalOriginal = translator.displayProvisionalOriginal
+        self.finalizedTranslation = translator.displayFinalizedTranslation
+        self.provisionalTranslation = translator.displayProvisionalTranslation
+    }
+
+    var hasAnyOriginal: Bool {
+        !finalizedOriginal.isEmpty || !provisionalOriginal.isEmpty
+    }
+}
+
+/// 純 CPU CoreGraphics/CoreText 字幕影格產生器：
+/// - 使用 IOSurface 支援的 `CVPixelBufferPool`（800x360 @ 2x Retina），確保跨進程 SpringBoard PiP 合成不黑屏
+/// - 完全於 CPU 繪製，於 iOS 背景狀態下同樣 100% 安全（不觸發背景 GPU/Metal 限制）
+/// - 版型、字重、顏色與自動縮放邏輯與 `SubtitleView` 一致
+@MainActor
+private final class SubtitleSampleBufferRenderer {
+    private static let logicalSize = PiPManager.preferredPiPSize
+    private static let renderScale: CGFloat = 2.0
+    private static let pixelWidth = Int(logicalSize.width * renderScale)
+    private static let pixelHeight = Int(logicalSize.height * renderScale)
+    private static let cardBackgroundColor = UIColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 1.0)
+    private static let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let bitmapInfo: UInt32 =
+        CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+    private static let shrinkFactors: [CGFloat] = [1.0, 0.88, 0.78, 0.68, 0.58, 0.50, 0.45]
+
+    private var pixelBufferPool: CVPixelBufferPool?
+    private var formatDescription: CMVideoFormatDescription?
+    private var lastSnapshot: SubtitleFrameSnapshot?
+    private var lastPixelBuffer: CVPixelBuffer?
+
+    func reset() {
+        lastSnapshot = nil
+        lastPixelBuffer = nil
+        formatDescription = nil
+        if let pool = pixelBufferPool {
+            CVPixelBufferPoolFlush(pool, .excessBuffers)
+            pixelBufferPool = nil
+        }
+    }
+
+    func makeSampleBuffer(
+        for snapshot: SubtitleFrameSnapshot,
+        presentationTimeStamp pts: CMTime,
+        forceRedraw: Bool
+    ) -> CMSampleBuffer? {
+        let pixelBuffer: CVPixelBuffer
+        if !forceRedraw, snapshot == lastSnapshot, let cached = lastPixelBuffer {
+            pixelBuffer = cached
+        } else {
+            guard let rendered = renderPixelBuffer(for: snapshot) else { return nil }
+            lastSnapshot = snapshot
+            lastPixelBuffer = rendered
+            pixelBuffer = rendered
+        }
+
+        let fmtDesc: CMVideoFormatDescription
+        if let cachedDesc = formatDescription {
+            fmtDesc = cachedDesc
+        } else {
+            var created: CMVideoFormatDescription?
+            let status = CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescriptionOut: &created
+            )
+            guard status == noErr, let created else { return nil }
+            formatDescription = created
+            fmtDesc = created
+        }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        let status = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: fmtDesc,
+            sampleTiming: &timing,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard status == noErr else { return nil }
+        return sampleBuffer
+    }
+
+    private func ensurePool() -> CVPixelBufferPool? {
+        if let pool = pixelBufferPool {
+            return pool
+        }
+        let pixelAttributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Self.pixelWidth,
+            kCVPixelBufferHeightKey as String: Self.pixelHeight,
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            // 關鍵：IOSurface 屬性為實體裝置跨進程 PiP 顯示必要條件，缺少會造成實體機 PiP 黑屏。
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+        ]
+        var createdPool: CVPixelBufferPool?
+        let status = CVPixelBufferPoolCreate(
+            kCFAllocatorDefault,
+            nil,
+            pixelAttributes as CFDictionary,
+            &createdPool
+        )
+        guard status == kCVReturnSuccess, let createdPool else {
+            AppLog.pip.error("PiP state: CVPixelBufferPoolCreate failed (status=\(status))")
+            return nil
+        }
+        pixelBufferPool = createdPool
+        return createdPool
+    }
+
+    private func renderPixelBuffer(for snapshot: SubtitleFrameSnapshot) -> CVPixelBuffer? {
+        guard let pool = ensurePool() else { return nil }
+        var bufferOut: CVPixelBuffer?
+        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &bufferOut)
+        guard status == kCVReturnSuccess, let pixelBuffer = bufferOut else { return nil }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard let ctx = CGContext(
+            data: baseAddress,
+            width: Self.pixelWidth,
+            height: Self.pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: Self.colorSpace,
+            bitmapInfo: Self.bitmapInfo
+        ) else {
+            return nil
+        }
+
+        // 1. 填滿不透明深色字幕底卡
+        ctx.setFillColor(Self.cardBackgroundColor.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: Self.pixelWidth, height: Self.pixelHeight))
+
+        // 2. 轉換座標系為 UIKit 左上原點邏輯點（400x180 pt @ 2x）
+        ctx.translateBy(x: 0, y: CGFloat(Self.pixelHeight))
+        ctx.scaleBy(x: Self.renderScale, y: -Self.renderScale)
+
+        UIGraphicsPushContext(ctx)
+        defer { UIGraphicsPopContext() }
+
+        drawSubtitleText(for: snapshot, in: Self.logicalSize)
+        return pixelBuffer
+    }
+
+    private func drawSubtitleText(for snapshot: SubtitleFrameSnapshot, in size: CGSize) {
+        let horizontalPadding: CGFloat = 18
+        let verticalPadding: CGFloat = 14
+        let contentWidth = size.width - horizontalPadding * 2
+        let contentHeight = size.height - verticalPadding * 2
+        let showOriginal = (snapshot.displayMode == .originalAndTranslation && snapshot.hasAnyOriginal)
+
+        let baseTransFontSize: CGFloat = (snapshot.displayMode == .translationOnly) ? 24.5 : 20.5
+        let baseOrigFontSize: CGFloat = 13.5
+        let sectionSpacing: CGFloat = showOriginal ? 7.0 : 0.0
+        let transLineSpacing: CGFloat = (snapshot.displayMode == .translationOnly) ? 4.0 : 3.0
+        let origLineSpacing: CGFloat = 2.0
+
+        var chosenOrigAttr: NSAttributedString?
+        var chosenTransAttr: NSAttributedString = makeTranslationAttributedString(
+            snapshot: snapshot,
+            fontSize: baseTransFontSize,
+            lineSpacing: transLineSpacing
+        )
+        var chosenOrigHeight: CGFloat = 0
+        var chosenTransHeight: CGFloat = 0
+
+        let measureOptions: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+        let unconstrainedSize = CGSize(width: contentWidth, height: .greatestFiniteMagnitude)
+
+        for factor in Self.shrinkFactors {
+            let origScale = max(factor, 0.50)
+            let origAttr: NSAttributedString? = showOriginal
+                ? makeOriginalAttributedString(
+                    snapshot: snapshot,
+                    fontSize: baseOrigFontSize * origScale,
+                    lineSpacing: origLineSpacing
+                )
+                : nil
+            let transAttr = makeTranslationAttributedString(
+                snapshot: snapshot,
+                fontSize: baseTransFontSize * factor,
+                lineSpacing: max(1.5, transLineSpacing * factor)
+            )
+
+            let rawOrigHeight = origAttr.map {
+                ceil($0.boundingRect(with: unconstrainedSize, options: measureOptions, context: nil).height)
+            } ?? 0
+            let effectiveOrigHeight = min(rawOrigHeight, contentHeight * 0.36)
+            let transHeight = ceil(transAttr.boundingRect(with: unconstrainedSize, options: measureOptions, context: nil).height)
+
+            chosenOrigAttr = origAttr
+            chosenTransAttr = transAttr
+            chosenOrigHeight = effectiveOrigHeight
+            chosenTransHeight = transHeight
+
+            if effectiveOrigHeight + sectionSpacing + transHeight <= contentHeight {
+                break
+            }
+        }
+
+        let drawOptions: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine]
+        let totalHeight = min(contentHeight, chosenOrigHeight + sectionSpacing + chosenTransHeight)
+        var cursorY = verticalPadding + max(0, (contentHeight - totalHeight) * 0.5)
+
+        if let origAttr = chosenOrigAttr, chosenOrigHeight > 0 {
+            let origRect = CGRect(x: horizontalPadding, y: cursorY, width: contentWidth, height: chosenOrigHeight)
+            origAttr.draw(with: origRect, options: drawOptions, context: nil)
+            cursorY += chosenOrigHeight + sectionSpacing
+        }
+
+        let remainingHeight = max(16, (verticalPadding + contentHeight) - cursorY)
+        let transRect = CGRect(x: horizontalPadding, y: cursorY, width: contentWidth, height: remainingHeight)
+        chosenTransAttr.draw(with: transRect, options: drawOptions, context: nil)
+    }
+
+    private func makeOriginalAttributedString(
+        snapshot: SubtitleFrameSnapshot,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat
+    ) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .left
+        paragraph.lineSpacing = lineSpacing
+        paragraph.lineBreakMode = .byWordWrapping
+
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .regular)
+        let finalized = snapshot.finalizedOriginal
+        let provisional = snapshot.provisionalOriginal
+
+        let result = NSMutableAttributedString()
+        if finalized.isEmpty {
+            result.append(NSAttributedString(string: provisional, attributes: [
+                .font: font,
+                .foregroundColor: UIColor(white: 1.0, alpha: 0.62),
+                .paragraphStyle: paragraph,
+            ]))
+        } else if provisional.isEmpty {
+            result.append(NSAttributedString(string: finalized, attributes: [
+                .font: font,
+                .foregroundColor: UIColor(white: 1.0, alpha: 0.68),
+                .paragraphStyle: paragraph,
+            ]))
+        } else {
+            result.append(NSAttributedString(string: finalized, attributes: [
+                .font: font,
+                .foregroundColor: UIColor(white: 1.0, alpha: 0.68),
+                .paragraphStyle: paragraph,
+            ]))
+            result.append(NSAttributedString(string: " " + provisional, attributes: [
+                .font: font,
+                .foregroundColor: UIColor(white: 1.0, alpha: 0.52),
+                .paragraphStyle: paragraph,
+            ]))
+        }
+        return result
+    }
+
+    private func makeTranslationAttributedString(
+        snapshot: SubtitleFrameSnapshot,
+        fontSize: CGFloat,
+        lineSpacing: CGFloat
+    ) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .left
+        paragraph.lineSpacing = lineSpacing
+        paragraph.lineBreakMode = .byWordWrapping
+
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let finalized = snapshot.finalizedTranslation
+        let provisional = snapshot.provisionalTranslation
+
+        let result = NSMutableAttributedString()
+        if finalized.isEmpty && provisional.isEmpty {
+            result.append(NSAttributedString(string: "等待字幕…", attributes: [
+                .font: font,
+                .foregroundColor: UIColor(white: 1.0, alpha: 0.65),
+                .paragraphStyle: paragraph,
+            ]))
+        } else if finalized.isEmpty {
+            result.append(NSAttributedString(string: provisional, attributes: [
+                .font: font,
+                .foregroundColor: UIColor(white: 1.0, alpha: 0.92),
+                .paragraphStyle: paragraph,
+            ]))
+        } else if provisional.isEmpty {
+            result.append(NSAttributedString(string: finalized, attributes: [
+                .font: font,
+                .foregroundColor: UIColor.white,
+                .paragraphStyle: paragraph,
+            ]))
+        } else {
+            result.append(NSAttributedString(string: finalized, attributes: [
+                .font: font,
+                .foregroundColor: UIColor.white,
+                .paragraphStyle: paragraph,
+            ]))
+            result.append(NSAttributedString(string: "\n" + provisional, attributes: [
+                .font: font,
+                .foregroundColor: UIColor(white: 1.0, alpha: 0.78),
+                .paragraphStyle: paragraph,
+            ]))
+        }
+        return result
+    }
+}
+
+// MARK: - PiPManager
+
+/// PiP 浮窗管理（使用 `AVSampleBufferDisplayLayer` 搭配原生系統關閉 × 與返回控制）：
+/// - 為什麼採用 `AVSampleBufferDisplayLayer` 而非 `AVPictureInPictureVideoCallViewController`：
+///   Apple 官方明確規定 `AVPictureInPictureVideoCallViewController` 不接收任何觸控事件，
+///   單點一律直接跳回 App 且無系統關閉鍵；改用 `AVSampleBufferDisplayLayer` 搭配公開 API
+///   `requiresLinearPlayback = true` 與無限即時時間軸，可提供原生可點擊的系統關閉（×）與返回按鈕：
+///   點 × 僅關閉 PiP 絕不跳回 App，點返回按鈕則平滑停駐回主畫面底部。
 /// - 前景進行中：字幕停駐於主畫面底部，絕不彈出浮動 PiP
-/// - 切至背景：自動啟動固定舒適比例（400x180）的 PiP 浮窗
-/// - 返回前景：自動將 PiP 停駐回主畫面底部，並清除前一次背景的讓位／按 X 抑制狀態與重試排程；
-///   若控制器曾遭系統衝突讓位、按 X 關閉或陷入異常狀態，於前景重建全新 PiP 控制器以確保下次切出必能恢復
-/// - 點 PiP 關閉（X）：僅隱藏本次背景停留期間的 PiP，不停止廣播／辨識／翻譯；
+/// - 切至背景：透過 `canStartPictureInPictureAutomaticallyFromInline` 自動啟動 400x180 比例 PiP
+/// - 返回前景：自動將 PiP 停駐回主畫面底部，並清除前一次背景的讓位／按 × 抑制狀態與重試排程；
+///   若控制器曾遭系統衝突讓位、按 × 關閉或陷入異常狀態，於前景重建全新 PiP 控制器以確保下次切出必能恢復
+/// - 點 PiP 關閉（×）：僅隱藏本次背景停留期間的 PiP，不停止廣播／辨識／翻譯；
 ///   直到下次「返回前景 → 再次切出背景」循環才會重新顯示 PiP
 /// - 系統 PiP 衝突（如 YouTube PiP 搶佔系統唯一 PiP 槽位）：優雅讓位並以退避節奏（3–5 秒）重試回收，
-///   絕不快速搶佔或形成重啟迴圈；使用者按 X 時全面抑制重試。
+///   絕不快速搶佔或形成重啟迴圈；使用者按 × 時全面抑制重試。
 @MainActor
-final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
+final class PiPManager: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
     private enum AppForegroundPhase: String {
         case foregroundActive
         case resigningActive
@@ -79,7 +452,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
     }
 
-    /// 單一固定舒適比例（約 2.22:1），直向與橫向皆易讀，內容依寬度自適應（不再於旋轉時重啟 PiP）。
+    /// 單一固定舒適比例（約 2.22:1），直向與橫向皆易讀，內容依寬度自適應。
     static let preferredPiPSize = CGSize(width: 400, height: 180)
 
     private static let backgroundStartFallbackDelay: TimeInterval = 0.35
@@ -88,14 +461,22 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private static let dockCompletionFallbackDelay: TimeInterval = 0.65
     private static let controllerPossibleGracePeriod: TimeInterval = 0.80
     private static let minBackgroundRebuildInterval: TimeInterval = 3.50
+    private static let frameKeepaliveInterval: TimeInterval = 1.00
     private static let conflictBackoffSchedule: [TimeInterval] = [3.0, 4.0, 5.0]
 
+    private let frameRenderer = SubtitleSampleBufferRenderer()
+    private weak var translator: Translator?
+    private weak var dockedSourceView: DockedPiPContainerView?
+    private var displayLayer: AVSampleBufferDisplayLayer?
+    private var controlTimebase: CMTimebase?
     private var pipController: AVPictureInPictureController?
-    private var pipVC: AVPictureInPictureVideoCallViewController?
-    private var hostController: UIHostingController<AnyView>?
-    private weak var dockedSourceView: UIView?
-    private weak var hostParentVC: UIViewController?
-    private var pendingContent: AnyView?
+
+    private var translatorChangeCancellable: AnyCancellable?
+    private var renderCoalesceScheduled = false
+    private var lastEnqueuedPTS: CMTime = .invalid
+    private var lastFrameEnqueuedAt: CFAbsoluteTime = 0
+    private var enqueuedFrameCount: UInt64 = 0
+    private var frameKeepaliveTimer: DispatchSourceTimer?
 
     private var possibleObservation: NSKeyValueObservation?
     private var suspendedObservation: NSKeyValueObservation?
@@ -116,14 +497,14 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     private var isRestoring = false
     private var isDockingForForeground = false
 
-    /// 使用者在本次背景停留期間主動按 X 隱藏 PiP；下次回到前景時重設為 false。
+    /// 使用者在本次背景停留期間主動按 × 隱藏 PiP；下次回到前景時重設為 false。
     private var isSuppressedByUserX = false
     /// 本次背景停留期間曾遭系統或他牌 App（如 YouTube）PiP 搶佔／讓位；下次回到前景或重新成功啟動時重設為 false。
     private var isDisplacedBySystem = false
     /// 目前控制器是否處於系統暫停狀態（isPictureInPictureSuspended）。
     private var isSuspendedBySystem = false
 
-    /// 曾遭系統衝突讓位、按 X 關閉、啟動失敗或異常停駐後，於前景重建全新 AVPictureInPictureController 以清除過期狀態。
+    /// 曾遭系統衝突讓位、按 × 關閉、啟動失敗或異常停駐後，於前景重建全新 AVPictureInPictureController 以清除過期狀態。
     private var needsControllerRebuildOnForeground = false
     /// 背景啟動嘗試未確認或 isPictureInPicturePossible 卡在 false 時，下次背景重試前重建控制器。
     private var needsControllerRebuildBeforeNextStart = false
@@ -140,7 +521,6 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
 
     var onFailed: ((String) -> Void)?
     var onActiveChanged: ((Bool) -> Void)?
-    var onPausedForBackgroundStintChanged: ((Bool) -> Void)?
 
     var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
     var isActive: Bool {
@@ -161,6 +541,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
     deinit {
         possibleObservation?.invalidate()
         suspendedObservation?.invalidate()
+        translatorChangeCancellable?.cancel()
+        frameKeepaliveTimer?.cancel()
         backgroundStartFallbackWorkItem?.cancel()
         conflictRetryWorkItem?.cancel()
         startConfirmationWorkItem?.cancel()
@@ -174,8 +556,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
     }
 
-    /// 開始翻譯階段：準備 PiP 控制器（停駐於前景底部，不於前景彈出浮窗），待切至背景時自動啟用。
-    func beginSession<Content: View>(content: Content) {
+    /// 開始翻譯階段：準備 sample-buffer PiP 控制器（停駐於前景底部，不於前景彈出浮窗），待切至背景時自動啟用。
+    func beginSession(translator: Translator) {
         teardown()
 
         guard isSupported else {
@@ -184,13 +566,14 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
 
         do {
-            try AudioSessionManager.activateForPiP()
+            try AudioSessionManager.activateForPiP(force: false)
             AudioSessionManager.resumeBackgroundKeepalive()
         } catch {
             onFailed?("Audio Session 設定失敗：\(error.localizedDescription)")
             return
         }
 
+        self.translator = translator
         foregroundPhase = AppForegroundPhase.current()
         isSessionActive = true
         isStoppingSession = false
@@ -209,12 +592,11 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         lastControllerCreatedAt = .distantPast
         lastBackgroundRebuildAt = .distantPast
         conflictRetryAttempt = 0
-        pendingContent = AnyView(content)
 
+        subscribeToTranslator(translator)
         addLifecycleObservers()
-        onPausedForBackgroundStintChanged?(false)
         onActiveChanged?(false)
-        AppLog.pip.info("PiP state: session begun (phase=\(self.foregroundPhase.rawValue, privacy: .public))")
+        AppLog.pip.info("PiP state: session begun (mode=sampleBuffer, phase=\(self.foregroundPhase.rawValue, privacy: .public))")
 
         if let sourceView = dockedSourceView,
            sourceView.window != nil,
@@ -223,8 +605,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
     }
 
-    /// 綁定底部停駐字幕區的真實 UIView 作為 PiP sourceView。
-    func attachDockedSourceView(_ view: UIView) {
+    /// 綁定底部停駐字幕區的真實 UIView 作為 PiP displayLayer 承載容器。
+    func attachDockedSourceView(_ view: DockedPiPContainerView) {
         let viewChanged = (dockedSourceView !== view)
         dockedSourceView = view
 
@@ -235,20 +617,17 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             return
         }
 
-        guard let controller = pipController, let pipVC else { return }
+        guard let controller = pipController, let displayLayer else { return }
         if !controller.isPictureInPictureActive && !isStartingTransition {
-            let parentVC = findNearestViewController(for: view) ?? hostParentVC ?? activeWindowAndRootViewController()?.1
-            if let parentVC {
-                attachPiPViewController(pipVC, to: parentVC, in: view)
-                hostParentVC = parentVC
-            }
+            view.attachDisplayLayer(displayLayer)
+            enqueueCurrentFrame(forceRedraw: false)
             if viewChanged && isInForeground {
                 rebuildController(reason: "source-view-changed")
             }
         }
     }
 
-    /// 系統媒體服務重置後重建 PiP 控制器。
+    /// 系統媒體服務重置後重建 PiP 控制器與顯示層。
     func handleMediaServicesReset() {
         guard isSessionActive, !isStoppingSession else { return }
         AppLog.pip.notice("PiP state: rebuilding after media services reset (phase=\(self.foregroundPhase.rawValue, privacy: .public))")
@@ -284,6 +663,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
 
         cancelBackgroundTimers()
         cancelStartingTransitionTimeout()
+        stopFrameKeepaliveTimer()
         dockFallbackWorkItem?.cancel()
         dockFallbackWorkItem = nil
         removeLifecycleObservers()
@@ -291,7 +671,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         possibleObservation = nil
         suspendedObservation?.invalidate()
         suspendedObservation = nil
-        pendingContent = nil
+        translatorChangeCancellable?.cancel()
+        translatorChangeCancellable = nil
 
         guard let controller = pipController else {
             teardown()
@@ -315,7 +696,136 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         dockedSourceView = nil
     }
 
-    // MARK: - Controller Setup, Rebuild & Hierarchy
+    // MARK: - Translator Subscription & Frame Rendering
+
+    private func subscribeToTranslator(_ translator: Translator) {
+        translatorChangeCancellable?.cancel()
+        translatorChangeCancellable = translator.objectWillChange.sink { [weak self] _ in
+            guard let self, self.isSessionActive, !self.isStoppingSession else { return }
+            self.scheduleCoalescedFrameRender()
+        }
+    }
+
+    /// 將同一 RunLoop 回合內多次 `@Published` 變更合併為單次 CoreGraphics 繪製。
+    private func scheduleCoalescedFrameRender() {
+        guard !renderCoalesceScheduled else { return }
+        renderCoalesceScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.renderCoalesceScheduled = false
+            guard self.isSessionActive, !self.isStoppingSession else { return }
+            self.enqueueCurrentFrame(forceRedraw: false)
+        }
+    }
+
+    private func enqueueCurrentFrame(forceRedraw: Bool) {
+        guard isSessionActive, !isStoppingSession,
+              let displayLayer,
+              let translator else { return }
+
+        let renderer = displayLayer.sampleBufferRenderer
+        if renderer.status == .failed {
+            let reason = renderer.error?.localizedDescription ?? "unknown"
+            AppLog.pip.notice("PiP state: sampleBufferRenderer failed (\(reason, privacy: .public)); flushing and resetting timebase")
+            renderer.flush()
+            configureTimebase(for: displayLayer)
+        }
+        if !renderer.isReadyForMoreMediaData {
+            renderer.flush()
+        }
+
+        let pts = nextMonotonicPTS()
+        let snapshot = SubtitleFrameSnapshot(translator: translator)
+        guard let sampleBuffer = frameRenderer.makeSampleBuffer(
+            for: snapshot,
+            presentationTimeStamp: pts,
+            forceRedraw: forceRedraw
+        ) else {
+            return
+        }
+
+        renderer.enqueue(sampleBuffer)
+        lastFrameEnqueuedAt = CFAbsoluteTimeGetCurrent()
+        enqueuedFrameCount &+= 1
+        if enqueuedFrameCount == 1 {
+            AppLog.pip.info("PiP state: first subtitle sample buffer enqueued")
+        }
+    }
+
+    private func configureTimebase(for layer: AVSampleBufferDisplayLayer) {
+        var timebase: CMTimebase?
+        let status = CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &timebase
+        )
+        if status == noErr, let timebase {
+            CMTimebaseSetTime(timebase, time: .zero)
+            CMTimebaseSetRate(timebase, rate: 1.0)
+            layer.controlTimebase = timebase
+            controlTimebase = timebase
+        } else {
+            layer.controlTimebase = nil
+            controlTimebase = nil
+        }
+        lastEnqueuedPTS = .invalid
+    }
+
+    private func nextMonotonicPTS() -> CMTime {
+        let raw: CMTime
+        if let timebase = controlTimebase {
+            raw = CMTimebaseGetTime(timebase)
+        } else {
+            raw = CMClockGetTime(CMClockGetHostTimeClock())
+        }
+        let candidate = raw.isValid ? raw : .zero
+        let result: CMTime
+        if lastEnqueuedPTS.isValid && CMTimeCompare(candidate, lastEnqueuedPTS) <= 0 {
+            result = CMTimeAdd(lastEnqueuedPTS, CMTime(value: 1, timescale: 600))
+        } else {
+            result = candidate
+        }
+        lastEnqueuedPTS = result
+        return result
+    }
+
+    private func startFrameKeepaliveTimer() {
+        guard frameKeepaliveTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(
+            deadline: .now() + Self.frameKeepaliveInterval,
+            repeating: Self.frameKeepaliveInterval,
+            leeway: .milliseconds(150)
+        )
+        timer.setEventHandler { [weak self] in
+            Self.onMain {
+                guard let self else { return }
+                guard self.isSessionActive, !self.isStoppingSession else {
+                    self.stopFrameKeepaliveTimer()
+                    return
+                }
+                let activeOrStarting = (self.pipController?.isPictureInPictureActive ?? false) || self.isStartingTransition
+                guard activeOrStarting else {
+                    self.stopFrameKeepaliveTimer()
+                    return
+                }
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastFrameEnqueuedAt >= Self.frameKeepaliveInterval * 0.85 {
+                    // 文字未變時直接重用快取 CVPixelBuffer，零重繪成本，確保長靜音時 iOS 18 PiP 不黑屏。
+                    self.enqueueCurrentFrame(forceRedraw: false)
+                }
+            }
+        }
+        timer.resume()
+        frameKeepaliveTimer = timer
+    }
+
+    private func stopFrameKeepaliveTimer() {
+        frameKeepaliveTimer?.cancel()
+        frameKeepaliveTimer = nil
+    }
+
+    // MARK: - Controller Setup, Rebuild & Layer Lifecycle
 
     @discardableResult
     private func setupControllerIfReady() -> Bool {
@@ -323,63 +833,52 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         guard let sourceView = dockedSourceView,
               sourceView.window != nil,
               !sourceView.bounds.isEmpty,
-              let content = pendingContent else {
-            return false
-        }
-        guard let parentVC = findNearestViewController(for: sourceView) ?? activeWindowAndRootViewController()?.1 else {
+              translator != nil else {
             return false
         }
 
-        let pipVC = AVPictureInPictureVideoCallViewController()
-        pipVC.preferredContentSize = Self.preferredPiPSize
-        pipVC.view.backgroundColor = .black
+        let layer = AVSampleBufferDisplayLayer()
+        layer.videoGravity = .resizeAspect
+        layer.backgroundColor = UIColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 1.0).cgColor
+        layer.preventsDisplaySleepDuringVideoPlayback = false
+        layer.frame = sourceView.bounds
+        configureTimebase(for: layer)
 
-        let host = UIHostingController(rootView: content)
-        host.safeAreaRegions = []
-        host.view.backgroundColor = .black
-        host.view.translatesAutoresizingMaskIntoConstraints = false
-
-        pipVC.addChild(host)
-        pipVC.view.addSubview(host.view)
-        NSLayoutConstraint.activate([
-            host.view.leadingAnchor.constraint(equalTo: pipVC.view.leadingAnchor),
-            host.view.trailingAnchor.constraint(equalTo: pipVC.view.trailingAnchor),
-            host.view.topAnchor.constraint(equalTo: pipVC.view.topAnchor),
-            host.view.bottomAnchor.constraint(equalTo: pipVC.view.bottomAnchor),
-        ])
-        host.didMove(toParent: pipVC)
-
-        attachPiPViewController(pipVC, to: parentVC, in: sourceView)
-        sourceView.layoutIfNeeded()
+        sourceView.attachDisplayLayer(layer)
+        self.displayLayer = layer
+        self.enqueuedFrameCount = 0
         CATransaction.flush()
 
-        let source = AVPictureInPictureController.ContentSource(
-            activeVideoCallSourceView: sourceView,
-            contentViewController: pipVC
-        )
-        let controller = AVPictureInPictureController(contentSource: source)
-        controller.canStartPictureInPictureAutomaticallyFromInline = !isSuppressedByUserX
-        controller.delegate = self
+        // 必須在建立 AVPictureInPictureController 前先送入至少一幀有效 CMSampleBuffer，
+        // 否則 iOS 會將 isPictureInPicturePossible 維持在 false。
+        enqueueCurrentFrame(forceRedraw: true)
 
-        self.hostParentVC = parentVC
-        self.pipVC = pipVC
-        self.hostController = host
+        let contentSource = AVPictureInPictureController.ContentSource(
+            sampleBufferDisplayLayer: layer,
+            playbackDelegate: self
+        )
+        let controller = AVPictureInPictureController(contentSource: contentSource)
+        controller.canStartPictureInPictureAutomaticallyFromInline = !isSuppressedByUserX
+        controller.requiresLinearPlayback = true
+        controller.delegate = self
+        controller.invalidatePlaybackState()
+
         self.pipController = controller
         self.lastControllerCreatedAt = Date()
         self.needsControllerRebuildOnForeground = false
 
         observeControllerState(controller)
-        AppLog.pip.info("PiP state: controller prepared (possible=\(controller.isPictureInPicturePossible), autoInline=\(controller.canStartPictureInPictureAutomaticallyFromInline), phase=\(self.foregroundPhase.rawValue, privacy: .public))")
+        AppLog.pip.info("PiP state: controller prepared (mode=sampleBuffer, possible=\(controller.isPictureInPicturePossible), autoInline=\(controller.canStartPictureInPictureAutomaticallyFromInline), phase=\(self.foregroundPhase.rawValue, privacy: .public))")
 
-        // 前景時絕不啟動浮窗；若建立當下已處於背景且使用者未按 X 且未由重建啟動流程接管，才安排背景啟動。
+        // 前景時絕不啟動浮窗；若建立當下已處於背景且使用者未按 × 且未由重建啟動流程接管，才安排背景啟動。
         if isInBackground && !isInForeground && !isSuppressedByUserX && !pendingStartAfterRebuild {
             scheduleBackgroundStartFallback()
         }
         return true
     }
 
-    /// 完整重建 AVPictureInPictureController 與 AVPictureInPictureVideoCallViewController，
-    /// 徹底清除系統衝突讓位或按 X 後殘留的異常狀態（例如 isPictureInPicturePossible 卡在 false 或代理失效）。
+    /// 完整重建 AVPictureInPictureController 與 AVSampleBufferDisplayLayer，
+    /// 徹底清除系統衝突讓位或按 × 後殘留的異常狀態（例如 isPictureInPicturePossible 卡在 false 或代理失效）。
     private func rebuildController(reason: String) {
         guard isSessionActive, !isStoppingSession else { return }
         AppLog.pip.info("PiP state: rebuilding controller (reason=\(reason, privacy: .public), phase=\(self.foregroundPhase.rawValue, privacy: .public))")
@@ -391,6 +890,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         dockFallbackWorkItem?.cancel()
         dockFallbackWorkItem = nil
         cancelStartingTransitionTimeout()
+        stopFrameKeepaliveTimer()
         startConfirmationWorkItem?.cancel()
         startConfirmationWorkItem = nil
         postRebuildStartWorkItem?.cancel()
@@ -409,26 +909,21 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             }
             pipController = nil
         }
-        if let host = hostController {
-            host.willMove(toParent: nil)
-            host.view.removeFromSuperview()
-            host.removeFromParent()
-            hostController = nil
+        if let oldLayer = displayLayer {
+            oldLayer.sampleBufferRenderer.flush()
+            oldLayer.controlTimebase = nil
+            dockedSourceView?.detachDisplayLayer(oldLayer)
+            displayLayer = nil
         }
-        if let oldPipVC = pipVC {
-            if oldPipVC.parent != nil {
-                oldPipVC.willMove(toParent: nil)
-                oldPipVC.view.removeFromSuperview()
-                oldPipVC.removeFromParent()
-            } else {
-                oldPipVC.view.removeFromSuperview()
-            }
-            pipVC = nil
-        }
-        hostParentVC = nil
+        controlTimebase = nil
+        lastEnqueuedPTS = .invalid
 
-        try? AudioSessionManager.activateForPiP()
-        AudioSessionManager.resumeBackgroundKeepalive()
+        if isInForeground {
+            try? AudioSessionManager.activateForPiP(force: false)
+            AudioSessionManager.resumeBackgroundKeepalive()
+        } else {
+            AudioSessionManager.ensureActiveForPiPInBackground()
+        }
 
         let created = setupControllerIfReady()
         if !created {
@@ -513,6 +1008,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             let activeNow = (pipController?.isPictureInPictureActive ?? false)
             if activeNow && !isInForeground {
                 isDisplacedBySystem = false
+                enqueueCurrentFrame(forceRedraw: false)
+                startFrameKeepaliveTimer()
                 onActiveChanged?(true)
                 AppLog.pip.info("PiP state: resumed automatically after system suspension")
             } else if !activeNow
@@ -573,6 +1070,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             }
         }
 
+        // 僅追蹤真正的系統音訊中斷（interruption .began），不把 YouTube 正常播片觸發的
+        // silenceSecondaryAudioHint 誤判為 PiP 搶佔衝突，避免使用者按 × 被誤判為系統讓位。
         let audioInterruption = center.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: audioSession,
@@ -587,27 +1086,12 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             }
         }
 
-        let secondaryHint = center.addObserver(
-            forName: AVAudioSession.silenceSecondaryAudioHintNotification,
-            object: audioSession,
-            queue: .main
-        ) { [weak self] notification in
-            let typeRaw = notification.userInfo?[AVAudioSessionSilenceSecondaryAudioHintTypeKey] as? UInt
-            Self.onMain {
-                guard let self, let typeRaw,
-                      let type = AVAudioSession.SilenceSecondaryAudioHintType(rawValue: typeRaw),
-                      type == .begin else { return }
-                self.lastAudioConflictAt = Date()
-            }
-        }
-
         lifecycleObservers = [
             willEnterFg,
             didBecomeActive,
             willResignActive,
             didEnterBg,
             audioInterruption,
-            secondaryHint,
         ]
     }
 
@@ -623,6 +1107,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         guard isSessionActive, !isStoppingSession else { return }
         foregroundPhase = .resigningActive
         if !isSuppressedByUserX, let controller = pipController, !controller.isPictureInPictureActive {
+            enqueueCurrentFrame(forceRedraw: false)
             controller.canStartPictureInPictureAutomaticallyFromInline = true
         }
     }
@@ -640,7 +1125,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             || startConfirmationWorkItem != nil
             || postRebuildStartWorkItem != nil)
 
-        // 返回前景時一律清除前一次背景的讓位、系統暫停、按 X 抑制狀態與所有背景重試計時器。
+        // 返回前景時一律清除前一次背景的讓位、系統暫停、按 × 抑制狀態與所有背景重試計時器。
         cancelBackgroundTimers()
         conflictRetryAttempt = 0
         isDisplacedBySystem = false
@@ -651,14 +1136,13 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         if isSuppressedByUserX {
             isSuppressedByUserX = false
             needsControllerRebuildOnForeground = true
-            onPausedForBackgroundStintChanged?(false)
         }
         if clearedDisplaced || clearedSuspended {
             needsControllerRebuildOnForeground = true
         }
 
-        // 先確保 AudioSession 與靜音保活於前景即處於作用中，再檢查或重建 PiP 控制器。
-        try? AudioSessionManager.activateForPiP()
+        // 前景時確保 AudioSession 與靜音保活處於作用中，再檢查或重建 PiP 控制器。
+        try? AudioSessionManager.activateForPiP(force: false)
         AudioSessionManager.resumeBackgroundKeepalive()
 
         AppLog.pip.info("PiP state: foreground entry (didBecomeActive=\(didBecomeActive), clearedDisplaced=\(clearedDisplaced), clearedSuspended=\(clearedSuspended), clearedX=\(clearedSuppressedByX), cancelledRetries=\(cancelledRetries), needsRebuild=\(self.needsControllerRebuildOnForeground))")
@@ -700,8 +1184,12 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             return
         }
 
-        ensureHierarchyAttached()
+        if let sourceView = dockedSourceView, let displayLayer {
+            sourceView.attachDisplayLayer(displayLayer)
+        }
+        enqueueCurrentFrame(forceRedraw: false)
         controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.invalidatePlaybackState()
     }
 
     private func handleDidEnterBackground() {
@@ -712,7 +1200,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         dockFallbackWorkItem = nil
         isDockingForForeground = false
 
-        // 若使用者已在本次背景期間按 X，保持隱藏，絕不重試。
+        // 若使用者已在本次背景期間按 ×，保持隱藏，絕不重試。
         guard !isSuppressedByUserX else {
             cancelBackgroundTimers()
             AppLog.pip.info("PiP state: background entry skipped (suppressed by user x)")
@@ -720,8 +1208,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
 
         conflictRetryAttempt = 0
-        try? AudioSessionManager.activateForPiP()
-        AudioSessionManager.resumeBackgroundKeepalive()
+        AudioSessionManager.ensureActiveForPiPInBackground()
 
         AppLog.pip.info("PiP state: background entry (hasController=\(self.pipController != nil), active=\(self.pipController?.isPictureInPictureActive ?? false), possible=\(self.pipController?.isPictureInPicturePossible ?? false), suspended=\(self.pipController?.isPictureInPictureSuspended ?? false), starting=\(self.isStartingTransition), needsRebuild=\(self.needsControllerRebuildOnForeground || self.needsControllerRebuildBeforeNextStart))")
 
@@ -734,7 +1221,10 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             return
         }
 
+        enqueueCurrentFrame(forceRedraw: false)
+
         if controller.isPictureInPictureActive && !controller.isPictureInPictureSuspended && !isSuspendedBySystem {
+            startFrameKeepaliveTimer()
             AppLog.pip.info("PiP state: already visibly active on background entry")
             return
         }
@@ -767,7 +1257,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
 
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         // 系統的 canStartPictureInPictureAutomaticallyFromInline 通常已於切出瞬間觸發；
-        // 若未觸發（例如裝置關閉自動 PiP、剛重建尚未自動觸發或另一 App 正佔用槽位），短延遲後補發全新背景啟動。
+        // 若未觸發（例如裝置關閉自動 PiP、剛重建尚未自動觸發或另一 App 正佔用槽位），短延遲後補發背景啟動。
         scheduleBackgroundStartFallback()
     }
 
@@ -855,8 +1345,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
         guard !isStartingTransition else { return }
 
-        try? AudioSessionManager.activateForPiP()
-        AudioSessionManager.resumeBackgroundKeepalive()
+        AudioSessionManager.ensureActiveForPiPInBackground()
 
         let now = Date()
         let controllerAge = now.timeIntervalSince(lastControllerCreatedAt)
@@ -899,13 +1388,12 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
 
         pendingStartAfterRebuild = false
-        ensureHierarchyAttached()
-        if let pipVC {
-            pipVC.preferredContentSize = Self.preferredPiPSize
-            pipVC.view.isHidden = false
-            pipVC.view.alpha = 1
+        if let sourceView = dockedSourceView, let displayLayer {
+            sourceView.attachDisplayLayer(displayLayer)
         }
+        enqueueCurrentFrame(forceRedraw: false)
         controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.invalidatePlaybackState()
         AppLog.pip.info("PiP state: start attempt (reclaim=\(isConflictReclaim), possible=\(controller.isPictureInPicturePossible), active=\(controller.isPictureInPictureActive), suspended=\(controller.isPictureInPictureSuspended))")
         controller.startPictureInPicture()
 
@@ -985,89 +1473,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         postRebuildStartWorkItem = nil
     }
 
-    // MARK: - View Hierarchy Helpers
-
-    private func ensureHierarchyAttached() {
-        guard let pipVC,
-              let sourceView = dockedSourceView,
-              pipController?.isPictureInPictureActive != true,
-              !isStartingTransition else {
-            return
-        }
-        guard let parentVC = findNearestViewController(for: sourceView) ?? hostParentVC ?? activeWindowAndRootViewController()?.1 else {
-            return
-        }
-        attachPiPViewController(pipVC, to: parentVC, in: sourceView)
-        hostParentVC = parentVC
-    }
-
-    private func attachPiPViewController(
-        _ pipVC: AVPictureInPictureVideoCallViewController,
-        to parentVC: UIViewController,
-        in sourceView: UIView
-    ) {
-        if pipVC.parent === parentVC, pipVC.view.superview === sourceView {
-            if !sourceView.bounds.isEmpty {
-                pipVC.view.frame = sourceView.bounds
-            }
-            pipVC.view.isHidden = false
-            pipVC.view.alpha = 1
-            pipVC.view.layoutIfNeeded()
-            return
-        }
-
-        if pipVC.parent != nil {
-            pipVC.willMove(toParent: nil)
-            pipVC.view.removeFromSuperview()
-            pipVC.removeFromParent()
-        } else if pipVC.view.superview != nil {
-            pipVC.view.removeFromSuperview()
-        }
-
-        // 保持 translatesAutoresizingMaskIntoConstraints = true，讓 AVKit 搬入 PiP 視窗時能正確套用 frame 與 autoresizingMask。
-        pipVC.view.translatesAutoresizingMaskIntoConstraints = true
-        pipVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        pipVC.view.frame = sourceView.bounds.isEmpty
-            ? CGRect(origin: .zero, size: Self.preferredPiPSize)
-            : sourceView.bounds
-        pipVC.view.isHidden = false
-        pipVC.view.alpha = 1
-
-        parentVC.addChild(pipVC)
-        sourceView.addSubview(pipVC.view)
-        pipVC.didMove(toParent: parentVC)
-        pipVC.view.layoutIfNeeded()
-    }
-
-    private func findNearestViewController(for view: UIView) -> UIViewController? {
-        var responder: UIResponder? = view.next
-        while let current = responder {
-            if let vc = current as? UIViewController {
-                return vc
-            }
-            responder = current.next
-        }
-        return view.window?.rootViewController
-    }
-
-    private func activeWindowAndRootViewController() -> (UIWindow, UIViewController)? {
-        let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let sortedScenes = windowScenes.sorted { lhs, rhs in
-            let lhsRank = lhs.activationState == .foregroundActive ? 0 : (lhs.activationState == .foregroundInactive ? 1 : 2)
-            let rhsRank = rhs.activationState == .foregroundActive ? 0 : (rhs.activationState == .foregroundInactive ? 1 : 2)
-            return lhsRank < rhsRank
-        }
-        for scene in sortedScenes {
-            let normalWindows = scene.windows.filter { window in
-                window.windowLevel == .normal && !window.isHidden && window.alpha > 0 && window.rootViewController != nil
-            }
-            if let window = normalWindows.first(where: { $0.isKeyWindow }) ?? normalWindows.first,
-               let rootVC = window.rootViewController {
-                return (window, rootVC)
-            }
-        }
-        return nil
-    }
+    // MARK: - Teardown & MainActor Dispatch Helpers
 
     private func teardown() {
         isSessionActive = false
@@ -1082,10 +1488,11 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         needsControllerRebuildBeforeNextStart = false
         pendingStartAfterRebuild = false
         conflictRetryAttempt = 0
-        pendingContent = nil
+        renderCoalesceScheduled = false
 
         cancelBackgroundTimers()
         cancelStartingTransitionTimeout()
+        stopFrameKeepaliveTimer()
         dockFallbackWorkItem?.cancel()
         dockFallbackWorkItem = nil
         stopFallbackWorkItem?.cancel()
@@ -1095,29 +1502,25 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         possibleObservation = nil
         suspendedObservation?.invalidate()
         suspendedObservation = nil
+        translatorChangeCancellable?.cancel()
+        translatorChangeCancellable = nil
 
         if let controller = pipController {
             controller.canStartPictureInPictureAutomaticallyFromInline = false
             controller.delegate = nil
             pipController = nil
         }
-        if let host = hostController {
-            host.willMove(toParent: nil)
-            host.view.removeFromSuperview()
-            host.removeFromParent()
-            hostController = nil
+        if let layer = displayLayer {
+            layer.sampleBufferRenderer.flush()
+            layer.controlTimebase = nil
+            dockedSourceView?.detachDisplayLayer(layer)
+            displayLayer = nil
         }
-        if let pipVC {
-            if pipVC.parent != nil {
-                pipVC.willMove(toParent: nil)
-                pipVC.view.removeFromSuperview()
-                pipVC.removeFromParent()
-            } else {
-                pipVC.view.removeFromSuperview()
-            }
-            self.pipVC = nil
-        }
-        hostParentVC = nil
+        controlTimebase = nil
+        lastEnqueuedPTS = .invalid
+        enqueuedFrameCount = 0
+        frameRenderer.reset()
+        translator = nil
     }
 
     private nonisolated static func onMain(_ work: @escaping @MainActor () -> Void) {
@@ -1136,6 +1539,60 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
         }
     }
 
+    // MARK: - AVPictureInPictureSampleBufferPlaybackDelegate
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        setPlaying playing: Bool
+    ) {
+        let controllerID = ObjectIdentifier(pictureInPictureController)
+        Self.onMain { [weak self] in
+            guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
+            // 即時字幕為持續串流，不因暫停鍵凍結畫面；若系統切換狀態則立即刷新為作用中。
+            self.enqueueCurrentFrame(forceRedraw: false)
+            if !playing {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          let controller = self.pipController,
+                          ObjectIdentifier(controller) == controllerID else { return }
+                    controller.invalidatePlaybackState()
+                }
+            }
+        }
+    }
+
+    nonisolated func pictureInPictureControllerTimeRangeForPlayback(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) -> CMTimeRange {
+        // Apple 官方即時串流建議值：duration = .positiveInfinity 隱藏進度條並避免載入轉圈。
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    }
+
+    nonisolated func pictureInPictureControllerIsPlaybackPaused(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) -> Bool {
+        false
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        didTransitionToRenderSize newRenderSize: CMVideoDimensions
+    ) {
+        let controllerID = ObjectIdentifier(pictureInPictureController)
+        Self.onMain { [weak self] in
+            guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
+            self.enqueueCurrentFrame(forceRedraw: false)
+        }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        skipByInterval skipInterval: CMTime,
+        completion completionHandler: @escaping () -> Void
+    ) {
+        completionHandler()
+    }
+
     // MARK: - AVPictureInPictureControllerDelegate
 
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
@@ -1148,8 +1605,8 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             self.pendingStartAfterRebuild = false
             self.cancelBackgroundTimers()
             self.scheduleStartingTransitionTimeout()
-            self.pipVC?.view.isHidden = false
-            self.pipVC?.view.alpha = 1
+            self.enqueueCurrentFrame(forceRedraw: false)
+            self.startFrameKeepaliveTimer()
             AppLog.pip.info("PiP state: will start (phase=\(self.foregroundPhase.rawValue, privacy: .public))")
         }
     }
@@ -1187,10 +1644,13 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             if suspendedNow {
                 self.isDisplacedBySystem = true
                 self.needsControllerRebuildOnForeground = true
+                self.stopFrameKeepaliveTimer()
             } else {
                 self.isDisplacedBySystem = false
                 self.needsControllerRebuildBeforeNextStart = false
                 self.conflictRetryAttempt = 0
+                self.enqueueCurrentFrame(forceRedraw: false)
+                self.startFrameKeepaliveTimer()
             }
             self.onActiveChanged?(!suspendedNow)
             AppLog.pip.info("PiP state: started in background (suspended=\(suspendedNow))")
@@ -1208,6 +1668,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
             self.isStartingTransition = false
             self.cancelStartingTransitionTimeout()
+            self.stopFrameKeepaliveTimer()
             self.startConfirmationWorkItem?.cancel()
             self.startConfirmationWorkItem = nil
 
@@ -1218,7 +1679,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             AppLog.pip.notice("PiP state: start failed: \(message, privacy: .public)")
             self.onActiveChanged?(false)
 
-            // 若在背景且使用者並未按 X（例如另一 App 正佔用系統 PiP 槽位），優雅讓位並退避重試回收，絕不終止翻譯階段。
+            // 若在背景且使用者並未按 ×（例如另一 App 正佔用系統 PiP 槽位），優雅讓位並退避重試回收，絕不終止翻譯階段。
             if self.isInBackground && !self.isInForeground && !self.isSuppressedByUserX {
                 self.scheduleConflictRetry(reason: "start-failed")
             }
@@ -1238,7 +1699,6 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
                 self.isSuspendedBySystem = false
                 self.conflictRetryAttempt = 0
                 self.cancelBackgroundTimers()
-                self.onPausedForBackgroundStintChanged?(false)
                 AppLog.pip.info("PiP state: restore requested; docking to foreground")
             }
             completionHandler(true)
@@ -1253,6 +1713,7 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             guard let self, self.pipController.map(ObjectIdentifier.init) == controllerID else { return }
             self.isStartingTransition = false
             self.cancelStartingTransitionTimeout()
+            self.stopFrameKeepaliveTimer()
             self.startConfirmationWorkItem?.cancel()
             self.startConfirmationWorkItem = nil
             self.dockFallbackWorkItem?.cancel()
@@ -1265,7 +1726,10 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
             }
 
             self.onActiveChanged?(false)
-            self.ensureHierarchyAttached()
+            if let sourceView = self.dockedSourceView, let displayLayer = self.displayLayer {
+                sourceView.attachDisplayLayer(displayLayer)
+                self.enqueueCurrentFrame(forceRedraw: false)
+            }
 
             let isForegroundDock = self.isRestoring
                 || self.isDockingForForeground
@@ -1283,7 +1747,6 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
                 self.isSuspendedBySystem = false
                 self.conflictRetryAttempt = 0
                 self.cancelBackgroundTimers()
-                self.onPausedForBackgroundStintChanged?(false)
                 pictureInPictureController.canStartPictureInPictureAutomaticallyFromInline = true
                 AppLog.pip.info("PiP state: docked to foreground bottom bar (rebuildAfterDock=\(shouldRebuild))")
                 if shouldRebuild {
@@ -1302,15 +1765,15 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
                 return
             }
 
-            // 背景下被停止且未經過 restoreUserInterface：區分「系統／他牌 PiP 衝突讓位」與「使用者主動按 X 隱藏」。
+            // 背景下被停止且未經過 restoreUserInterface：區分「系統／他牌 PiP 衝突讓位」與「使用者主動按 × 隱藏」。
             let now = Date()
             let wasRecentlySuspended = self.isSuspendedBySystem
                 || self.isDisplacedBySystem
                 || pictureInPictureController.isPictureInPictureSuspended
-                || now.timeIntervalSince(self.lastSuspendedAt) < 5.0
-            let hadRecentAudioConflict = now.timeIntervalSince(self.lastAudioConflictAt) < 2.5
+                || now.timeIntervalSince(self.lastSuspendedAt) < 3.0
+            let hadRecentAudioConflict = now.timeIntervalSince(self.lastAudioConflictAt) < 1.5
             let pipBecameUnavailable = !pictureInPictureController.isPictureInPicturePossible
-            let stoppedImmediatelyAfterStart = now.timeIntervalSince(self.lastPiPStartedAt) < 1.5
+            let stoppedImmediatelyAfterStart = now.timeIntervalSince(self.lastPiPStartedAt) < 0.8
             let isSystemDisplacement = wasRecentlySuspended
                 || hadRecentAudioConflict
                 || pipBecameUnavailable
@@ -1333,15 +1796,14 @@ final class PiPManager: NSObject, AVPictureInPictureControllerDelegate {
                 return
             }
 
-            // 使用者主動按 PiP 上的 X：僅隱藏本次背景停留期間的浮窗，音訊擷取／辨識／翻譯持續執行，
-            // 並全面抑制背景重試，直到下次「返回前景 → 再次切出背景」才恢復。
+            // 使用者主動按 PiP 原生關閉鍵（×）：僅隱藏本次背景停留期間的浮窗，音訊擷取／辨識／翻譯持續執行，
+            // 不跳回 App，並全面抑制背景重試，直到下次「返回前景 → 再次切出背景」才恢復。
             self.isSuppressedByUserX = true
             self.isDisplacedBySystem = false
             self.needsControllerRebuildOnForeground = true
             self.conflictRetryAttempt = 0
             self.cancelBackgroundTimers()
             pictureInPictureController.canStartPictureInPictureAutomaticallyFromInline = false
-            self.onPausedForBackgroundStintChanged?(true)
             AppLog.pip.info("PiP state: x pressed by user; suppressed until next foreground->background cycle")
         }
     }

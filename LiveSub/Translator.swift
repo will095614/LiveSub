@@ -162,6 +162,7 @@ final class Translator: ObservableObject {
     // 每個來源語種（"en" / "ja" / "zh" / "ko"）各自的 Apple Translation worker；
     // TranslationSession 嚴格只在 .translationTask 閉包存活期間使用，絕不外洩。
     private var appleWorkers: [String: AppleWorkerState] = [:]
+    private var failedAppleLanguages: Set<String> = []
     private var isPreparingAppleSession = false
     private var preparationWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
@@ -199,6 +200,11 @@ final class Translator: ObservableObject {
     private var appleDrainTask: Task<Void, Never>?
     private var recentOriginals: [String] = []
 
+    // 管線診斷計數器（節流輸出至 AppLog.translation，不記錄原文或金鑰）
+    private var partialTranslationsCount: UInt64 = 0
+    private var finalAppleTranslationsCount: UInt64 = 0
+    private var finalGeminiTranslationsCount: UInt64 = 0
+
     private static let maxRetainedCommitted = 8
 
     init() {
@@ -228,11 +234,19 @@ final class Translator: ObservableObject {
 
     /// 目前應顯示的已定案字幕段（若最新一句很短則保留前一句，避免單字洗掉整句）。
     private var visibleCommittedSegments: [CommittedSubtitle] {
-        let nonEmpty = committedSegments.filter { !$0.translated.isEmpty }
-        guard let newest = nonEmpty.last else { return [] }
+        var newest: CommittedSubtitle?
+        var previous: CommittedSubtitle?
+        for seg in committedSegments.reversed() where !seg.translated.isEmpty {
+            if newest == nil {
+                newest = seg
+            } else {
+                previous = seg
+                break
+            }
+        }
+        guard let newest else { return [] }
 
-        if nonEmpty.count >= 2 {
-            let previous = nonEmpty[nonEmpty.count - 2]
+        if let previous {
             let newestUnits = Self.cjkEquivalentLength(newest.translated)
             let combinedUnits = Self.cjkEquivalentLength(previous.translated) + newestUnits
             if newestUnits < 10.0 && combinedUnits <= 44.0 {
@@ -281,8 +295,18 @@ final class Translator: ObservableObject {
 
     // MARK: - Apple Translation Session Worker Loop
 
+    /// 檢查指定語種的 Apple Translation worker 是否曾因非取消錯誤退出而需要重啟（絕不誤傷尚在初始化中的 worker）。
+    func needsWorkerRevival(for sourceKey: String) -> Bool {
+        failedAppleLanguages.contains(sourceKey) && appleWorkers[sourceKey] == nil
+    }
+
     /// 供 SwiftUI 的 `.translationTask` 呼叫，依來源語種 key（"en" / "ja" / "zh" / "ko"）在合法生命週期內持續服務裝置端翻譯。
-    func runAppleTranslationLoop(for sourceKey: String, using translationSession: TranslationSession) async {
+    func runAppleTranslationLoop(
+        for sourceKey: String,
+        sourceLanguage: Locale.Language,
+        targetLanguage: Locale.Language,
+        using translationSession: TranslationSession
+    ) async {
         let workerID = UUID()
         let worker = AppleWorkerState(workerID: workerID)
 
@@ -300,12 +324,16 @@ final class Translator: ObservableObject {
         }
 
         appleWorkers[sourceKey] = worker
+        failedAppleLanguages.remove(sourceKey)
         readyAppleLanguages.remove(sourceKey)
 
         defer {
             if appleWorkers[sourceKey]?.workerID == workerID {
                 appleWorkers.removeValue(forKey: sourceKey)
                 readyAppleLanguages.remove(sourceKey)
+                if !Task.isCancelled && worker.preparationError != nil {
+                    failedAppleLanguages.insert(sourceKey)
+                }
                 let orphaned = worker.jobs
                 worker.jobs.removeAll()
                 for job in orphaned {
@@ -318,25 +346,62 @@ final class Translator: ObservableObject {
             }
         }
 
-        // 無輪詢序列化 prepareTranslation()，避免自動模式同時彈出英／日／韓語言包下載視窗互相衝突。
-        guard await acquireApplePreparationLock() else { return }
-        do {
-            defer { releaseApplePreparationLock() }
-            guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
-            try await translationSession.prepareTranslation()
-        } catch is CancellationError {
+        // 先檢查裝置端語言包是否已安裝：
+        // - 已安裝：不需排隊等待其他語種的下載視窗，立即就緒；即使在背景中 prepareTranslation 拋錯仍可直接 translate()。
+        // - 未安裝但支援：序列化呼叫 prepareTranslation()，避免自動模式同時彈出英／日／韓下載視窗互相衝突。
+        let availabilityStatus = await LanguageAvailability().status(from: sourceLanguage, to: targetLanguage)
+        guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
+
+        switch availabilityStatus {
+        case .unsupported:
+            worker.preparationError = "此語言對不支援裝置端翻譯"
+            AppLog.translation.notice("Pipeline[translation]: Apple Translation unsupported (\(sourceKey, privacy: .public) -> \(targetLanguage.minimalIdentifier, privacy: .public))")
             return
-        } catch {
-            guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
-            worker.preparationError = error.localizedDescription
-            AppLog.translation.notice("Apple Translation prepare failed (\(sourceKey, privacy: .public)): \(error.localizedDescription, privacy: .public)")
-            return
+
+        case .installed:
+            do {
+                try await translationSession.prepareTranslation()
+            } catch is CancellationError {
+                return
+            } catch {
+                AppLog.translation.info("Pipeline[translation]: prepareTranslation skipped for already-installed pack (\(sourceKey, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            }
+
+        case .supported:
+            guard await acquireApplePreparationLock() else { return }
+            do {
+                defer { releaseApplePreparationLock() }
+                guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
+                try await translationSession.prepareTranslation()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
+                worker.preparationError = error.localizedDescription
+                AppLog.translation.notice("Pipeline[translation]: Apple Translation prepare failed (\(sourceKey, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+                return
+            }
+
+        @unknown default:
+            guard await acquireApplePreparationLock() else { return }
+            do {
+                defer { releaseApplePreparationLock() }
+                guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
+                try await translationSession.prepareTranslation()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
+                worker.preparationError = error.localizedDescription
+                AppLog.translation.notice("Pipeline[translation]: Apple Translation prepare failed (\(sourceKey, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+                return
+            }
         }
 
         guard !Task.isCancelled, appleWorkers[sourceKey]?.workerID == workerID else { return }
         worker.isReady = true
         readyAppleLanguages.insert(sourceKey)
-        AppLog.translation.info("Apple Translation worker ready (\(sourceKey, privacy: .public))")
+        AppLog.translation.info("Pipeline[translation]: Apple Translation worker ready (\(sourceKey, privacy: .public) -> \(targetLanguage.minimalIdentifier, privacy: .public))")
 
         while !Task.isCancelled && appleWorkers[sourceKey]?.workerID == workerID {
             if !worker.jobs.isEmpty {
@@ -442,6 +507,9 @@ final class Translator: ObservableObject {
         recentOriginals.removeAll()
         committedSegments.removeAll()
         forceNextGeminiFlush = false
+        partialTranslationsCount = 0
+        finalAppleTranslationsCount = 0
+        finalGeminiTranslationsCount = 0
 
         latestOriginal = ""
         latestTranslated = ""
@@ -481,6 +549,9 @@ final class Translator: ObservableObject {
         } else {
             self.cachedAPIKey = nil
         }
+
+        let readyList = readyAppleLanguages.sorted().joined(separator: ",")
+        AppLog.translation.info("Pipeline[translation]: session begun (auto=\(isAutoDetect), target=\(targetID, privacy: .public), sameLang=\(isSameLanguage), geminiActive=\(self.geminiActive), readyWorkers=[\(readyList, privacy: .public)])")
     }
 
     // MARK: - Streaming Partial Translation
@@ -603,9 +674,17 @@ final class Translator: ObservableObject {
                 self.partialTranslated = translated
                 self.lastPartialTranslatedSource = text
                 self.lastPartialTranslatedLanguage = languageCode
+                self.partialTranslationsCount &+= 1
+                if self.partialTranslationsCount == 1 || self.partialTranslationsCount % 15 == 0 {
+                    AppLog.translation.info("Pipeline[translation]: partial output #\(self.partialTranslationsCount) (lang=\(languageCode, privacy: .public), outChars=\(translated.count))")
+                }
                 self.syncLatestSummaryFields()
+            } catch is CancellationError {
+                // 新請求取代舊暫定翻譯，正常取消
             } catch {
-                // 暫定翻譯失敗或被新請求取消時靜默保留目前畫面，交由定案階段或下一輪 partial 處理
+                if self.partialTranslationsCount == 0 {
+                    AppLog.translation.notice("Pipeline[translation]: partial translate unavailable/failed (lang=\(languageCode, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+                }
             }
         }
     }
@@ -975,6 +1054,8 @@ final class Translator: ObservableObject {
                     }
                     guard !Task.isCancelled, self.sessionGeneration == generation else { return }
 
+                    self.finalGeminiTranslationsCount &+= UInt64(batch.count)
+                    AppLog.translation.info("Pipeline[translation]: Gemini batch output (batchSize=\(batch.count), totalGemini=\(self.finalGeminiTranslationsCount))")
                     self.clearStatus()
                     self.recentOriginals = Array((self.recentOriginals + batch.map(\.text)).suffix(3))
                 } catch is CancellationError {
@@ -1137,6 +1218,10 @@ final class Translator: ObservableObject {
             let translated = try await appleTranslateSingle(item.text, sourceKey: item.languageCode)
             guard sessionGeneration == generation else { return }
             updateCommittedSegment(id: item.segmentID, translated: translated, markApple: true)
+            finalAppleTranslationsCount &+= 1
+            if finalAppleTranslationsCount == 1 || finalAppleTranslationsCount % 10 == 0 {
+                AppLog.translation.info("Pipeline[translation]: Apple final output #\(self.finalAppleTranslationsCount) (lang=\(item.languageCode, privacy: .public), outChars=\(translated.count))")
+            }
             if !geminiEnabled && statusSeverity == .warning {
                 clearStatus()
             }

@@ -53,9 +53,9 @@ private struct DetectedLanguageBadge: View {
     }
 }
 
-/// 將 SwiftUI 底部停駐區橋接至 UIKit `DockedPiPContainerView`，作為 PiP 的 `activeVideoCallSourceView`。
+/// 將 SwiftUI 底部停駐區橋接至 UIKit `DockedPiPContainerView`，承載 PiP 的 `AVSampleBufferDisplayLayer`。
 private struct DockedPiPSourceRepresentable: UIViewRepresentable {
-    let onLayoutReady: (UIView) -> Void
+    let onLayoutReady: (DockedPiPContainerView) -> Void
 
     func makeUIView(context: Context) -> DockedPiPContainerView {
         let view = DockedPiPContainerView()
@@ -191,6 +191,7 @@ struct ContentView: View {
     private static let geminiCustomModelKey = "geminiCustomModel"
     private static let legacyGeminiModelKey = "geminiModel"
 
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var session = SessionController()
     @AppStorage(SourceLanguage.storageKey) private var sourceID = SourceLanguage.auto.id
     @AppStorage(ContentView.targetLanguageStorageKey) private var targetID = "zh-Hant"
@@ -254,7 +255,6 @@ struct ContentView: View {
 
     private var statusBadgeColor: Color {
         if session.hasFatalError { return .red }
-        if session.isInterrupted { return .orange }
         if session.isStarting || session.isStopping { return .blue }
         if session.isRunning {
             return session.broadcastConnected ? .green : .orange
@@ -266,7 +266,6 @@ struct ContentView: View {
         if session.hasFatalError { return "發生錯誤" }
         if session.isStopping { return "正在結束…" }
         if session.isStarting { return "啟動中…" }
-        if session.isInterrupted { return "音訊暫時中斷" }
         if session.isRunning {
             return session.broadcastConnected ? "即時翻譯中" : "等待螢幕廣播"
         }
@@ -328,23 +327,48 @@ struct ContentView: View {
             .onChange(of: targetID) { _, _ in
                 updateTranslationConfigs()
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    reviveMissingTranslationWorkersIfNeeded()
+                }
+            }
             .background {
                 ZStack {
                     Color.clear
                         .translationTask(enTranslationConfig) { translationSession in
-                            await session.translator.runAppleTranslationLoop(for: "en", using: translationSession)
+                            await session.translator.runAppleTranslationLoop(
+                                for: "en",
+                                sourceLanguage: Locale.Language(identifier: "en"),
+                                targetLanguage: Locale.Language(identifier: targetID),
+                                using: translationSession
+                            )
                         }
                     Color.clear
                         .translationTask(jaTranslationConfig) { translationSession in
-                            await session.translator.runAppleTranslationLoop(for: "ja", using: translationSession)
+                            await session.translator.runAppleTranslationLoop(
+                                for: "ja",
+                                sourceLanguage: Locale.Language(identifier: "ja"),
+                                targetLanguage: Locale.Language(identifier: targetID),
+                                using: translationSession
+                            )
                         }
                     Color.clear
                         .translationTask(zhTranslationConfig) { translationSession in
-                            await session.translator.runAppleTranslationLoop(for: "zh", using: translationSession)
+                            await session.translator.runAppleTranslationLoop(
+                                for: "zh",
+                                sourceLanguage: Locale.Language(identifier: "zh-Hans"),
+                                targetLanguage: Locale.Language(identifier: targetID),
+                                using: translationSession
+                            )
                         }
                     Color.clear
                         .translationTask(koTranslationConfig) { translationSession in
-                            await session.translator.runAppleTranslationLoop(for: "ko", using: translationSession)
+                            await session.translator.runAppleTranslationLoop(
+                                for: "ko",
+                                sourceLanguage: Locale.Language(identifier: "ko"),
+                                targetLanguage: Locale.Language(identifier: targetID),
+                                using: translationSession
+                            )
                         }
                 }
                 .allowsHitTesting(false)
@@ -442,6 +466,7 @@ struct ContentView: View {
             } else {
                 Button {
                     focusedField = nil
+                    reviveMissingTranslationWorkersIfNeeded()
                     let targetName = Self.targets.first { $0.id == targetID }?.name ?? "繁體中文"
                     Task {
                         await session.start(
@@ -781,6 +806,22 @@ struct ContentView: View {
         case "zh": zhTranslationConfig = cfg
         case "ko": koTranslationConfig = cfg
         default: break
+        }
+    }
+
+    /// 若先前有 `.translationTask` 因背景切換或暫時性錯誤而退出，透過 `invalidate()` 自動重新啟動該語種 worker。
+    private func reviveMissingTranslationWorkersIfNeeded() {
+        if enTranslationConfig != nil && session.translator.needsWorkerRevival(for: "en") {
+            enTranslationConfig?.invalidate()
+        }
+        if jaTranslationConfig != nil && session.translator.needsWorkerRevival(for: "ja") {
+            jaTranslationConfig?.invalidate()
+        }
+        if zhTranslationConfig != nil && session.translator.needsWorkerRevival(for: "zh") {
+            zhTranslationConfig?.invalidate()
+        }
+        if koTranslationConfig != nil && session.translator.needsWorkerRevival(for: "ko") {
+            koTranslationConfig?.invalidate()
         }
     }
 }

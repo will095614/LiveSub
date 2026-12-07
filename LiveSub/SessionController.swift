@@ -42,7 +42,6 @@ final class SessionController: ObservableObject {
     @Published var isRunning = false
     @Published var isStarting = false
     @Published var isStopping = false
-    @Published var isInterrupted = false
     @Published var broadcastConnected = false
     @Published var isPiPActive = false
     @Published var hasFatalError = false
@@ -65,8 +64,8 @@ final class SessionController: ObservableObject {
         }
     }
 
-    /// 供主畫面底部停駐字幕區綁定真實 UIView，作為 PiP 進出停駐與背景浮窗的 sourceView。
-    func attachDockedSourceView(_ view: UIView) {
+    /// 供主畫面底部停駐字幕區綁定真實 UIView，作為 PiP 進出停駐與背景浮窗的承載容器。
+    func attachDockedSourceView(_ view: DockedPiPContainerView) {
         pipManager.attachDockedSourceView(view)
     }
 
@@ -81,7 +80,6 @@ final class SessionController: ObservableObject {
         guard !isRunning, !isStarting, !isStopping else { return }
         isStarting = true
         hasFatalError = false
-        isInterrupted = false
         defer { isStarting = false }
 
         let sessionID = UUID()
@@ -90,7 +88,7 @@ final class SessionController: ObservableObject {
         availabilityCheckTask?.cancel()
         availabilityCheckTask = nil
 
-        // 清除上一次停止寫入的 App Group 停止旗標，避免影響即將啟動的螢幕廣播。
+        // 清除上一次停止寫入的 App Group 停止旗標與標記檔，避免影響即將啟動的螢幕廣播。
         BroadcastIPC.clearStopFlag()
 
         let targetLanguage = Locale.Language(identifier: targetID)
@@ -125,22 +123,22 @@ final class SessionController: ObservableObject {
         guard authorized else {
             hasFatalError = true
             statusText = "需要語音辨識權限（設定 → LiveSub → 語音辨識）"
-            AppLog.session.notice("Speech recognition authorization denied")
+            AppLog.session.notice("Pipeline[session]: speech recognition authorization denied")
             return
         }
 
         // 2. Audio Session + 背景靜音保活（不打斷 YouTube，並確保隱藏 PiP 或讓位期間背景不被掛起）
         do {
-            try AudioSessionManager.activateForPiP()
+            try AudioSessionManager.activateForPiP(force: true)
             AudioSessionManager.startBackgroundKeepalive()
         } catch {
             hasFatalError = true
             statusText = "Audio Session 設定失敗：\(error.localizedDescription)"
-            AppLog.session.error("AudioSession activation failed: \(error.localizedDescription, privacy: .public)")
+            AppLog.session.error("Pipeline[session]: AudioSession activation failed: \(error.localizedDescription, privacy: .public)")
             return
         }
 
-        // 3. 語音辨識引擎
+        // 3. 語音辨識引擎（先啟動辨識再開啟音訊接收，避免既有廣播立刻重連時漏接 onConnected / 首幀音訊）
         let recognitionMode: SpeechRecognitionMode = source.isAutoDetect
             ? .autoEnJaKo
             : .single(localeID: source.id, languageCode: source.languageCode)
@@ -151,50 +149,12 @@ final class SessionController: ObservableObject {
             return
         }
 
-        // 4. 音訊接收（先開監聽，廣播開始後 Extension 才連得上）
-        do {
-            try receiver.start(
-                onPCM: { [weak speech] data in
-                    speech?.appendPCM16(data)
-                },
-                onConnected: { [weak self, weak speech] in
-                    speech?.setBroadcastConnected(true)
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                        self.broadcastConnected = true
-                        if !self.isInterrupted {
-                            self.statusText = "廣播已連接，辨識中…"
-                        }
-                    }
-                },
-                onDisconnected: { [weak self, weak speech] in
-                    speech?.setBroadcastConnected(false)
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                        self.broadcastConnected = false
-                        if !self.isInterrupted {
-                            self.statusText = "廣播已中斷，等待重新連接…"
-                        }
-                    }
-                },
-                onError: { [weak self] message in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
-                        self.stop(finalStatus: message, isError: true)
-                    }
-                }
-            )
-        } catch {
-            AudioSessionManager.deactivate()
-            hasFatalError = true
-            statusText = "音訊監聽啟動失敗：\(error.localizedDescription)"
-            AppLog.session.error("AudioReceiver start failed: \(error.localizedDescription, privacy: .public)")
-            return
-        }
-
-        // 5. 啟動辨識、生命週期監聽與停駐式 PiP 準備（前景停駐於底部，不彈浮窗；切到背景自動轉 PiP）
         self.speech = speech
+        self.isRunning = true
+        self.broadcastConnected = false
+        self.isPiPActive = false
         addLifecycleObservers()
+
         speech.start(
             onPartial: { [weak self] transcript in
                 Task { @MainActor [weak self] in
@@ -216,16 +176,60 @@ final class SessionController: ObservableObject {
             }
         )
 
-        isRunning = true
-        isPiPActive = false
-        if source.isAutoDetect {
-            statusText = speech.supportsOnDevice
-                ? "已開始（自動英日韓）：點下方廣播按鈕開始分享，切到 YouTube 時字幕將自動浮窗"
-                : "已開始（自動英日韓，部分語言用伺服器辨識）：點下方廣播按鈕，切到 YouTube 時自動浮窗"
-        } else {
-            statusText = speech.supportsOnDevice
-                ? "已開始：點下方廣播按鈕開始分享，切到 YouTube 時字幕將自動浮窗"
-                : "已開始（此語言用伺服器辨識）：點下方廣播按鈕，切到 YouTube 時自動浮窗"
+        // 4. 音訊接收（辨識已就緒後立即開啟監聽，廣播連上即可直接送入 SpeechEngine）
+        do {
+            try receiver.start(
+                onPCM: { [weak speech] data in
+                    speech?.appendPCM16(data)
+                },
+                onConnected: { [weak self, weak speech] in
+                    speech?.setBroadcastConnected(true)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
+                        self.broadcastConnected = true
+                        self.statusText = "廣播已連接，辨識中…"
+                        AppLog.session.info("Pipeline[session]: broadcast connected")
+                    }
+                },
+                onDisconnected: { [weak self, weak speech] in
+                    speech?.setBroadcastConnected(false)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
+                        self.broadcastConnected = false
+                        self.statusText = "廣播已中斷，等待重新連接…"
+                        AppLog.session.info("Pipeline[session]: broadcast disconnected")
+                    }
+                },
+                onError: { [weak self] message in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeSessionID == sessionID, self.isRunning else { return }
+                        self.stop(finalStatus: message, isError: true)
+                    }
+                }
+            )
+        } catch {
+            removeLifecycleObservers()
+            _ = speech.stop()
+            self.speech = nil
+            self.isRunning = false
+            AudioSessionManager.deactivate()
+            hasFatalError = true
+            statusText = "音訊監聽啟動失敗：\(error.localizedDescription)"
+            AppLog.session.error("Pipeline[session]: AudioReceiver start failed: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+
+        // 5. 停駐式 PiP 準備（前景停駐於底部，不彈浮窗；切到背景自動轉 PiP）
+        if !broadcastConnected {
+            if source.isAutoDetect {
+                statusText = speech.supportsOnDevice
+                    ? "已開始（自動英日韓）：點下方廣播按鈕開始分享，切到 YouTube 時字幕將自動浮窗"
+                    : "已開始（自動英日韓，部分語言用伺服器辨識）：點下方廣播按鈕，切到 YouTube 時自動浮窗"
+            } else {
+                statusText = speech.supportsOnDevice
+                    ? "已開始：點下方廣播按鈕開始分享，切到 YouTube 時字幕將自動浮窗"
+                    : "已開始（此語言用伺服器辨識）：點下方廣播按鈕，切到 YouTube 時自動浮窗"
+            }
         }
 
         pipManager.onActiveChanged = { [weak self] active in
@@ -236,8 +240,8 @@ final class SessionController: ObservableObject {
             guard let self, self.activeSessionID == sessionID else { return }
             self.stop(finalStatus: "浮窗初始化失敗：\(message)", isError: true)
         }
-        pipManager.beginSession(content: SubtitleView(translator: translator))
-        AppLog.session.info("Session started (source=\(source.id, privacy: .public), target=\(targetID, privacy: .public), gemini=\(geminiEnabled))")
+        pipManager.beginSession(translator: translator)
+        AppLog.session.info("Pipeline[session]: session started (source=\(source.id, privacy: .public), target=\(targetID, privacy: .public), gemini=\(geminiEnabled), onDevice=\(speech.supportsOnDevice))")
     }
 
     /// 完整停止整個階段：通知 Broadcast Extension 結束廣播、立刻關閉 PiP、停止辨識與翻譯並停用音訊保活。
@@ -245,7 +249,6 @@ final class SessionController: ObservableObject {
         guard isRunning else { return }
         isRunning = false
         isStopping = true
-        isInterrupted = false
         broadcastConnected = false
         speechErrorText = ""
         hasFatalError = isError
@@ -257,7 +260,7 @@ final class SessionController: ObservableObject {
         activeSessionID = stopSessionID
         removeLifecycleObservers()
 
-        // 1. 立刻通知 Broadcast Extension 結束系統螢幕廣播（App Group 旗標 + Darwin 通知 + Socket STOP 指令）
+        // 1. 立刻通知 Broadcast Extension 結束系統螢幕廣播（App Group 旗標／檔案 + Darwin 通知 + Socket STOP 指令）
         BroadcastIPC.requestStopBroadcast()
         receiver.stop(notifyBroadcastStop: true)
 
@@ -269,7 +272,7 @@ final class SessionController: ObservableObject {
         speech = nil
 
         statusText = finalStatus ?? "正在結束…"
-        AppLog.session.info("Session stopping everything (isError=\(isError))")
+        AppLog.session.info("Pipeline[session]: session stopping everything (isError=\(isError))")
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -278,6 +281,7 @@ final class SessionController: ObservableObject {
             self.isStopping = false
             AudioSessionManager.deactivate()
             self.statusText = finalStatus ?? "已停止"
+            AppLog.session.info("Pipeline[session]: session fully stopped")
         }
     }
 
@@ -347,27 +351,27 @@ final class SessionController: ObservableObject {
             queue: .main
         ) { [weak self] notification in
             let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning,
                       let typeRaw,
                       let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
                 switch type {
                 case .began:
-                    self.isInterrupted = true
-                    self.statusText = "音訊暫時中斷，結束後將自動恢復…"
-                    AudioSessionManager.pauseBackgroundKeepalive()
-                    self.speech?.pauseForInterruption()
-                    AppLog.session.info("Audio session interruption began")
+                    // 關鍵：SpeechEngine 音訊來自 ReplayKit loopback socket，不使用麥克風也不依賴 AVAudioSession。
+                    // 當 YouTube 等非混音播放 App 開始播放影片而中斷我們的 playback session 時，
+                    // 僅暫停靜音保活播放器以不搶佔音訊焦點，絕不暫停語音辨識或翻譯管線！
+                    AudioSessionManager.markInterrupted()
+                    AppLog.session.info("Pipeline[session]: AVAudioSession interruption began (keepalive paused; speech/translation continue uninterrupted)")
                 case .ended:
-                    self.isInterrupted = false
-                    try? AudioSessionManager.activateForPiP()
-                    AudioSessionManager.resumeBackgroundKeepalive()
+                    let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+                    let shouldResume = options.contains(.shouldResume)
+                        || UIApplication.shared.applicationState == .active
+                        || !AVAudioSession.sharedInstance().isOtherAudioPlaying
+                    AudioSessionManager.handleInterruptionEnded(shouldResume: shouldResume)
                     self.receiver.ensureListening()
-                    self.speech?.resumeAfterInterruption()
-                    self.statusText = self.broadcastConnected
-                        ? "廣播已連接，辨識中…"
-                        : "廣播已中斷，等待重新連接…"
-                    AppLog.session.info("Audio session interruption ended")
+                    self.speech?.ensureHealthyAfterRouteChange()
+                    AppLog.session.info("Pipeline[session]: AVAudioSession interruption ended (shouldResume=\(shouldResume))")
                 @unknown default:
                     break
                 }
@@ -381,13 +385,17 @@ final class SessionController: ObservableObject {
         ) { [weak self] notification in
             let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning, !self.isInterrupted,
+                guard let self, self.isRunning,
                       let reasonRaw,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else { return }
                 switch reason {
                 case .newDeviceAvailable, .oldDeviceUnavailable, .override, .wakeFromSleep:
-                    try? AudioSessionManager.activateForPiP()
-                    AudioSessionManager.resumeBackgroundKeepalive()
+                    if UIApplication.shared.applicationState == .active {
+                        try? AudioSessionManager.activateForPiP(force: false)
+                        AudioSessionManager.resumeBackgroundKeepalive()
+                    } else {
+                        AudioSessionManager.ensureActiveForPiPInBackground()
+                    }
                     // 音訊來自 ReplayKit socket 而非麥克風，只檢查並補救異常 slot，避免無謂重啟健康辨識器
                     self.speech?.ensureHealthyAfterRouteChange()
                 default:
@@ -403,13 +411,12 @@ final class SessionController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning else { return }
-                self.isInterrupted = false
-                try? AudioSessionManager.activateForPiP()
+                try? AudioSessionManager.activateForPiP(force: true)
                 AudioSessionManager.restartBackgroundKeepalive()
                 self.receiver.ensureListening()
                 self.speech?.resetAfterMediaServicesReset()
                 self.pipManager.handleMediaServicesReset()
-                AppLog.session.info("Recovered audio, speech, and PiP after media services reset")
+                AppLog.session.info("Pipeline[session]: recovered audio, speech, and PiP after media services reset")
             }
         }
 
@@ -421,21 +428,13 @@ final class SessionController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning else { return }
                 do {
-                    try AudioSessionManager.activateForPiP()
+                    try AudioSessionManager.activateForPiP(force: true)
                     AudioSessionManager.resumeBackgroundKeepalive()
-                    if self.isInterrupted {
-                        // iOS 不保證每次 .began 中斷皆會配對 .ended；回到前景成功重啟 AudioSession 時即主動恢復。
-                        self.isInterrupted = false
-                        self.speech?.resumeAfterInterruption()
-                        self.statusText = self.broadcastConnected
-                            ? "廣播已連接，辨識中…"
-                            : "廣播已中斷，等待重新連接…"
-                        AppLog.session.info("Cleared stale audio interruption on foreground return")
-                    }
                 } catch {
-                    AppLog.session.notice("Foreground AudioSession reactivation failed: \(error.localizedDescription, privacy: .public)")
+                    AppLog.session.notice("Pipeline[session]: foreground AudioSession reactivation failed: \(error.localizedDescription, privacy: .public)")
                 }
                 self.receiver.ensureListening()
+                self.speech?.ensureHealthyAfterRouteChange()
             }
         }
 
